@@ -1,10 +1,10 @@
-defmodule CustomIASC.NodeObserver do
+defmodule IASC.NodeObserver do
   use GenServer
   require Logger
 
-  alias CustomIASC.HordeSupervisor
+  alias IASC.HordeSupervisor
 
-  @registries [Vuelos.Registry, Alertas.Registry]
+  @registries [IASC.HordeRegistry]
 
   def start_link(_) do
     GenServer.start_link(__MODULE__, %{})

@@ -9,24 +9,26 @@ defmodule IascHordeExample.Application do
   def start(_type, _args) do
     children = [
       {Cluster.Supervisor, [topologies(), [name: MinimalExample.ClusterSupervisor]]}, #libcluster
+      IASC.HordeRegistry,
 
-
-      Supervisor.child_spec({CustomIASC.HordeRegistry, [name: Vuelos.Registry]}, id: :vuelos_registry),
-      Supervisor.child_spec({CustomIASC.HordeRegistry, [name: Alertas.Registry]}, id: :alertas_registry),
+      {Vuelos.VueloStore, []},
+      {Alertas.AlertaStore, []},
+      Vuelos.Sync,
+      Alertas.Sync,
 
       # https://hexdocs.pm/horde/Horde.UniformQuorumDistribution.html
-      {CustomIASC.HordeSupervisor,
+      {IASC.HordeSupervisor,
         [strategy: :one_for_one,
         distribution_strategy: Horde.UniformQuorumDistribution,
         process_redistribution: :active
       ]
         },
 
-      CustomIASC.NodeObserver.Supervisor, # node supervisor. Not from Horde
+      IASC.NodeObserver.Supervisor, # node supervisor. Not from Horde
 
       {Task, fn ->
         for store <- [Vuelos.VueloStore, Alertas.AlertaStore] do
-          case Horde.DynamicSupervisor.start_child(CustomIASC.HordeSupervisor, store) do
+          case Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, store) do
             {:ok, _pid} -> :ok
             {:error, {:already_started, _pid}} -> :ok
             other -> IO.inspect(other, label: "start_child #{inspect(store)}")

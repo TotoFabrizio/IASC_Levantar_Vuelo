@@ -3,31 +3,29 @@ defmodule Vuelos.VueloStore do
 
   alias Vuelos.Vuelo
 
+  # Estado: %{id => %Vuelo{}}
   def start_link(_opts) do
-    Agent.start_link(fn -> %{} end, name: via())
+    Agent.start_link(fn -> %{} end, name: __MODULE__)
   end
-
-  # Nombre global para que exista una sola instancia en todo el clúster
-  def via, do: {:via, Horde.Registry, {Vuelos.Registry, :vuelo_store}}
 
   # --- Escritura ---
 
-  def put(%Vuelo{} = flight) do
-    Agent.update(via(), &Map.put(&1, flight.id, flight))
+  def put(%Vuelo{} = vuelo) do
+    Agent.update(__MODULE__, &Map.put(&1, vuelo.id, vuelo))
   end
 
   def delete(id) do
-    Agent.update(via(), &Map.delete(&1, id))
+    Agent.update(__MODULE__, &Map.delete(&1, id))
   end
 
   # --- Lectura ---
 
-  def get(id), do: Agent.get(via(), &Map.get(&1, id))
+  def get(id), do: Agent.get(__MODULE__, &Map.get(&1, id))
 
-  def all, do: Agent.get(via(), &Map.values/1)
+  def all, do: Agent.get(__MODULE__, &Map.values/1)
 
   def by_route(origin, destination) do
-    Agent.get(via(), fn flights ->
+    Agent.get(__MODULE__, fn flights ->
       flights
       |> Map.values()
       |> Enum.filter(&(&1.origin == origin and &1.destination == destination))
@@ -37,7 +35,7 @@ defmodule Vuelos.VueloStore do
   def with_active_offer do
     now = DateTime.utc_now()
 
-    Agent.get(via(), fn flights ->
+    Agent.get(__MODULE__, fn flights ->
       flights
       |> Map.values()
       |> Enum.filter(fn f ->
@@ -46,18 +44,21 @@ defmodule Vuelos.VueloStore do
     end)
   end
 
-  # --- Reserva atómica ---
+# --- Replicación ---
 
-  def reserve(id, type, qty) do
-    Agent.get_and_update(via(), fn flights ->
-      with %Vuelo{} = flight <- Map.get(flights, id),
-           available when available >= qty <- Map.get(flight.seats, type, 0) do
-        updated = put_in(flight.seats[type], available - qty)
-        {:ok, Map.put(flights, id, updated)}
-      else
-        nil -> {{:error, :flight_not_found}, flights}
-        _ -> {{:error, :not_enough_seats}, flights}
-      end
-    end)
+  def replicate(%Vuelo{} = vuelo),
+    do: :rpc.multicall(Node.list(), __MODULE__, :put, [vuelo], 5_000)
+
+  def delete_everywhere(id) do
+    delete(id)
+    :rpc.multicall(Node.list(), __MODULE__, :delete, [id], 5_000)
+  end
+
+  # --- Sincronización entre nodos ---
+
+  def export, do: Agent.get(__MODULE__, & &1)
+
+  def merge(remote) when is_map(remote) do
+    Agent.update(__MODULE__, fn local -> Map.merge(remote, local) end)
   end
 end

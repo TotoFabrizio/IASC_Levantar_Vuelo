@@ -1,4 +1,4 @@
-defmodule CustomIASC.NodeObserver.Supervisor do
+defmodule IASC.NodeObserver.Supervisor do
   use Supervisor
 
   def start_link(init_arg) do
@@ -6,7 +6,7 @@ defmodule CustomIASC.NodeObserver.Supervisor do
   end
 
   def init(_init_arg) do
-    children = [{CustomIASC.NodeObserver, []}]
+    children = [{IASC.NodeObserver, []}]
 
     Supervisor.init(children, strategy: :one_for_one)
   end

@@ -1,4 +1,4 @@
-defmodule CustomIASC.HordeSupervisor do
+defmodule IASC.HordeSupervisor do
   use Horde.DynamicSupervisor
 
   def start_link(opts) do
