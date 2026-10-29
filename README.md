@@ -115,3 +115,23 @@ Horde.Supervisor and Horde.Registry are just two new tools in your OTP toolbox.
 ### what's behind the scenes?
 
 Horde is built on delta-CRDTs. CRDTs (conflict-free replicated data types) are guaranteed to converge (eventually, but Horde communicates aggressively to keep divergences to a minimum)
+
+
+
+###Ejemplos de comandos
+```elixir
+Vuelos.VueloDynamicSupervisor.create_vuelo(%{
+  id: 1,
+  aircraft_type: "A320",
+  origin: "EZE",
+  destination: "MAD",
+  departure_at: DateTime.utc_now() |> DateTime.add(30, :day),
+  offer_expires_at: DateTime.utc_now() |> DateTime.add(7, :day),
+  seats: %{ventana: 60, pasillo: 60, entre_asientos: 60}
+})
+
+Vuelos.Vuelo.get(1)
+
+Vuelos.Vuelo.reserve(1, :ventana, 2)
+
+```

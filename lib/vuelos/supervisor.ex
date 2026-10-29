@@ -1,9 +1,8 @@
 defmodule Vuelos.VueloDynamicSupervisor do
   alias Vuelos.{Vuelo, VueloStore}
 
-  def create_vuelo(id, aircraft_type, origin, destination, departure_at, offer_expires_at) do
-    spec = {Vuelo, {id, aircraft_type, origin, destination, departure_at, offer_expires_at}}
-    Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, spec)
+  def create_vuelo(datos) when is_map(datos) do
+    Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, {Vuelo, datos})
   end
 
   def delete_vuelo(id) do
