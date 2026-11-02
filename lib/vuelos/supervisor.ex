@@ -1,8 +1,14 @@
 defmodule Vuelos.VueloDynamicSupervisor do
   alias Vuelos.{Vuelo, VueloStore}
 
+  @doc """
+  Datos obligatorios: id, aircraft_type, origin, destination, departure_at,
+  offer_expires_at y seats (%{ventana: n, pasillo: n, entre_asientos: n}).
+  """
   def create_vuelo(datos) when is_map(datos) do
-    Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, {Vuelo, datos})
+    with :ok <- Vuelo.validar(datos) do
+      Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, {Vuelo, datos})
+    end
   end
 
   def delete_vuelo(id) do

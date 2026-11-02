@@ -2,6 +2,7 @@ defmodule Vuelos.VueloStore do
   use Agent
 
   alias Vuelos.Vuelo
+  alias Alertas.Alerta
 
   # Estado: %{id => %Vuelo{}}
   def start_link(_opts) do
@@ -38,13 +39,15 @@ defmodule Vuelos.VueloStore do
     Agent.get(__MODULE__, fn flights ->
       flights
       |> Map.values()
-      |> Enum.filter(fn f ->
-        f.offer_expires_at && DateTime.compare(now, f.offer_expires_at) == :lt
-      end)
+      |> Enum.filter(fn f -> DateTime.compare(now, f.offer_expires_at) == :lt end)
     end)
   end
 
-# --- Replicación ---
+  # Vuelos que cumplen una alerta (misma ruta y coincide la fecha y/o el mes)
+  def by_alerta(%Alerta{} = alerta),
+    do: Enum.filter(all(), &Alerta.coincide?(alerta, &1))
+
+  # --- Replicación ---
 
   def replicate(%Vuelo{} = vuelo),
     do: :rpc.multicall(Node.list(), __MODULE__, :put, [vuelo], 5_000)

@@ -3,12 +3,13 @@ defmodule Vuelos.Vuelo do
   require Logger
 
   alias Vuelos.VueloStore
+  alias Notificador.Notificador
 
-  @enforce_keys [:id, :aircraft_type, :origin, :destination, :departure_at]
-  defstruct [
-    :id, :aircraft_type, :origin, :destination, :departure_at, :offer_expires_at,
-    seats: %{ventana: 0, pasillo: 0, entre_asientos: 0}
-  ]
+  @seat_types [:ventana, :pasillo, :entre_asientos]
+  @required [:id, :aircraft_type, :origin, :destination, :departure_at, :offer_expires_at, :seats]
+
+  @enforce_keys @required
+  defstruct @required
 
   def via(id), do: {:via, Horde.Registry, {IASC.HordeRegistry, {:vuelo, id}}}
 
@@ -32,7 +33,7 @@ defmodule Vuelos.Vuelo do
 
   # --- Callbacks ---
 
- @impl true
+  @impl true
   def init(%{id: id} = datos) do
     Process.flag(:trap_exit, true)
     Logger.info("Process created... Vuelo: #{id}")
@@ -41,6 +42,7 @@ defmodule Vuelos.Vuelo do
     state = VueloStore.get(id) || build_state(datos)
 
     VueloStore.put(state)
+    Notificador.vuelo_nuevo(state)
     {:ok, state, {:continue, :replicate}}
   end
 
@@ -50,10 +52,14 @@ defmodule Vuelos.Vuelo do
       aircraft_type: datos.aircraft_type,
       origin: datos.origin,
       destination: datos.destination,
-      departure_at: datos.departure_at,
-      offer_expires_at: Map.get(datos, :offer_expires_at),
-      seats: Map.merge(%{ventana: 0, pasillo: 0, entre_asientos: 0}, Map.get(datos, :seats, %{}))
+      departure_at: a_minuto(datos.departure_at),
+      offer_expires_at: a_minuto(datos.offer_expires_at),
+      seats: Map.take(datos.seats, @seat_types)
     }
+  end
+
+  def a_minuto(%DateTime{} = dt) do
+    %DateTime{dt | second: 0, microsecond: {0, 0}}
   end
 
   @impl true
@@ -68,19 +74,27 @@ defmodule Vuelos.Vuelo do
   def handle_call({:reserve, type, qty}, _from, state) do
     available = Map.get(state.seats, type, 0)
 
-    if available >= qty do
-      new_state = put_in(state.seats[type], available - qty)
-      VueloStore.put(new_state)
-      {:reply, {:ok, new_state}, new_state, {:continue, :replicate}}
-    else
-      {:reply, {:error, :not_enough_seats}, state}
+    cond do
+      expired?(state) ->
+        {:reply, {:error, :offer_expired}, state}
+
+      available < qty ->
+        {:reply, {:error, :not_enough_seats}, state}
+
+      true ->
+        new_state = put_in(state.seats[type], available - qty)
+        VueloStore.put(new_state)
+        {:reply, {:ok, new_state}, new_state, {:continue, :replicate}}
     end
   end
 
+  defp expired?(%{offer_expires_at: exp}),
+    do: DateTime.compare(DateTime.utc_now(), exp) != :lt
+
   def whereis(id) do
-  case Horde.Registry.lookup(IASC.HordeRegistry, {:vuelo, id}) do
-    [{pid, _}] -> pid
-    [] -> nil
+    case Horde.Registry.lookup(IASC.HordeRegistry, {:vuelo, id}) do
+      [{pid, _}] -> pid
+      [] -> nil
+    end
   end
-end
 end

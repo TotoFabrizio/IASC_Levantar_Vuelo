@@ -2,6 +2,7 @@ defmodule Alertas.AlertaStore do
   use Agent
 
   alias Alertas.Alerta
+  alias Vuelos.Vuelo
 
   # Estado: %{id => %Alerta{}}
   def start_link(_opts), do: Agent.start_link(fn -> %{} end, name: __MODULE__)
@@ -20,6 +21,10 @@ defmodule Alertas.AlertaStore do
 
   def by_route(origin, destination),
     do: Enum.filter(all(), &(&1.origin == origin and &1.destination == destination))
+
+  # Alertas que aplican a un vuelo (misma ruta y coincide la fecha y/o el mes)
+  def by_vuelo(%Vuelo{} = vuelo),
+    do: Enum.filter(all(), &Alerta.coincide?(&1, vuelo))
 
   # --- Replicación ---
 

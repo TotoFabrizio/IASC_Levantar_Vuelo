@@ -134,4 +134,7 @@ Vuelos.Vuelo.get(1)
 
 Vuelos.Vuelo.reserve(1, :ventana, 2)
 
+Alertas.AlertaDynamicSupervisor.create_alerta(1,DateTime.utc_now() |> DateTime.add(30, :day) , nil, "EZE", "MAD", "Pedro")
+
+Alertas.AlertaDynamicSupervisor.create_alerta(1, nil, 12, "EZE", "MAD", "Pedro")
 ```

@@ -15,6 +15,7 @@ defmodule IascHordeExample.Application do
       {Alertas.AlertaStore, []},
       Vuelos.Sync,
       Alertas.Sync,
+      Notificador.Notificador,
 
       # https://hexdocs.pm/horde/Horde.UniformQuorumDistribution.html
       {IASC.HordeSupervisor,
@@ -25,16 +26,6 @@ defmodule IascHordeExample.Application do
         },
 
       IASC.NodeObserver.Supervisor, # node supervisor. Not from Horde
-
-      {Task, fn ->
-        for store <- [Vuelos.VueloStore, Alertas.AlertaStore] do
-          case Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, store) do
-            {:ok, _pid} -> :ok
-            {:error, {:already_started, _pid}} -> :ok
-            other -> IO.inspect(other, label: "start_child #{inspect(store)}")
-          end
-        end
-      end}
     ]
 
     # See https://hexdocs.pm/elixir/Supervisor.html for other strategies and supported options
