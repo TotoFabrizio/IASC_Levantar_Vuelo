@@ -2,12 +2,21 @@ defmodule Vuelos.VueloDynamicSupervisor do
   alias Vuelos.{Vuelo, VueloStore}
 
   @doc """
-  Datos obligatorios: id, aircraft_type, origin, destination, departure_at,
+  El id lo genera el sistema y se devuelve como {:ok, id, pid}.
+  Datos obligatorios: aircraft_type, origin, destination, departure_at,
   offer_expires_at y seats (%{ventana: n, pasillo: n, entre_asientos: n}).
   """
   def create_vuelo(datos) when is_map(datos) do
-    with :ok <- Vuelo.validar(datos) do
-      Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, {Vuelo, datos})
+    id = Vuelo.new_id()
+
+    spec =
+      datos
+      |> Map.take([:aircraft_type, :origin, :destination, :departure_at, :offer_expires_at, :seats])
+      |> Map.put(:id, id)
+
+    with :ok <- Vuelo.validar(spec),
+         {:ok, pid} <- Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, {Vuelo, spec}) do
+      {:ok, id, pid}
     end
   end
 

@@ -12,7 +12,8 @@ defmodule Vuelos.VueloStore do
   # --- Escritura ---
 
   def put(%Vuelo{} = vuelo) do
-    Agent.update(__MODULE__, &Map.put(&1, vuelo.id, vuelo))
+    # No pisa una versión más nueva
+    Agent.update(__MODULE__, &Map.update(&1, vuelo.id, vuelo, fn actual -> IASC.Version.newest(actual, vuelo) end))
   end
 
   def delete(id) do
@@ -62,6 +63,8 @@ defmodule Vuelos.VueloStore do
   def export, do: Agent.get(__MODULE__, & &1)
 
   def merge(remote) when is_map(remote) do
-    Agent.update(__MODULE__, fn local -> Map.merge(remote, local) end)
+    Agent.update(__MODULE__, fn local ->
+      Map.merge(local, remote, fn _id, l, r -> IASC.Version.newest(l, r) end)
+    end)
   end
 end

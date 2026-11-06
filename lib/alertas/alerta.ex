@@ -7,7 +7,10 @@ defmodule Alertas.Alerta do
 
   # `date` (DateTime) y `month` (1..12) son opcionales por separado, pero al menos uno es obligatorio.
   @enforce_keys [:id, :origin, :destination, :persona]
-  defstruct [:id, :date, :month, :origin, :destination, :persona]
+  defstruct [:id, :date, :month, :origin, :destination, :persona, :updated_at, :origin_node]
+
+  @doc "ID aleatorio, único entre nodos y reinicios"
+  def new_id, do: :crypto.strong_rand_bytes(8) |> Base.url_encode64(padding: false)
 
   def via(id), do: {:via, Horde.Registry, {IASC.HordeRegistry, {:alerta, id}}}
 
@@ -70,6 +73,9 @@ defmodule Alertas.Alerta do
 
   def get(id), do: GenServer.call(via(id), :get)
 
+  @doc "Pide al proceso (local) que adopte la versión más nueva del store"
+  def refresh(pid) when is_pid(pid), do: GenServer.cast(pid, :refresh)
+
   # --- Callbacks ---
 
   @impl true
@@ -80,14 +86,14 @@ defmodule Alertas.Alerta do
     # Si el proceso fue reiniciado en este nodo, recupera el estado guardado
     state =
       AlertaStore.get(id) ||
-        %__MODULE__{
+        IASC.Version.stamp(%__MODULE__{
           id: id,
           date: a_minuto(date),
           month: month,
           origin: origin,
           destination: destination,
           persona: persona
-        }
+        })
 
     AlertaStore.put(state)
     Notificador.alerta_nueva(state)
@@ -108,6 +114,39 @@ defmodule Alertas.Alerta do
 
   @impl true
   def handle_call(:get, _from, state), do: {:reply, state, state}
+
+
+  # Si Horde detecta el mismo nombre registrado en dos nodos (al reconectarse tras una
+  # partición), le avisa a uno con {:shutdown, :name_conflict}. Como usamos trap_exit,
+  # llega como mensaje: terminamos con razón :shutdown para que `transient` no lo reinicie.
+  @impl true
+  def handle_info({:EXIT, _from, reason}, state)
+      when reason in [:name_conflict, {:shutdown, :name_conflict}] do
+    Logger.warning("Conflicto de nombre, termina el proceso duplicado: #{inspect(state.id)}")
+    {:stop, {:shutdown, :name_conflict}, state}
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  # Después de un merge de stores, adopta la versión más nueva que haya en el store local
+  @impl true
+  def handle_cast(:refresh, state) do
+    case AlertaStore.get(state.id) do
+      nil ->
+        {:noreply, state}
+
+      stored ->
+        winner = IASC.Version.newest(state, stored)
+
+        if winner == stored do
+          {:noreply, winner}
+        else
+          # el estado del proceso es más nuevo que el guardado: lo guarda y lo replica
+          AlertaStore.put(winner)
+          {:noreply, winner, {:continue, :replicate}}
+        end
+    end
+  end
 
   def whereis(id) do
     case Horde.Registry.lookup(IASC.HordeRegistry, {:alerta, id}) do

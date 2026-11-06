@@ -2,10 +2,13 @@ defmodule Alertas.AlertaDynamicSupervisor do
   alias Alertas.{Alerta, AlertaStore}
 
   @doc "Al menos uno de `date` (DateTime) o `month` (1..12) tiene que ser distinto de nil."
-  def create_alerta(id, date, month, origin, destination, persona) do
-    with :ok <- Alerta.validar(date, month) do
-      spec = {Alerta, {id, date, month, origin, destination, persona}}
-      Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, spec)
+  def create_alerta(date, month, origin, destination, persona) do
+    id = Alerta.new_id()
+    spec = {Alerta, {id, date, month, origin, destination, persona}}
+
+    with :ok <- Alerta.validar(date, month),
+         {:ok, pid} <- Horde.DynamicSupervisor.start_child(IASC.HordeSupervisor, spec) do
+      {:ok, id, pid}
     end
   end
 

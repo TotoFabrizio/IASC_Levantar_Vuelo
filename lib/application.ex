@@ -16,6 +16,7 @@ defmodule IascHordeExample.Application do
       Vuelos.Sync,
       Alertas.Sync,
       Notificador.Notificador,
+      IASC.Monitor,
 
       # https://hexdocs.pm/horde/Horde.UniformQuorumDistribution.html
       {IASC.HordeSupervisor,
@@ -34,12 +35,11 @@ defmodule IascHordeExample.Application do
   end
 
   defp topologies do
-    # https://hexdocs.pm/libcluster/Cluster.Strategy.Epmd.html
-    [
-      horde_minimal_example: [
-        strategy: Cluster.Strategy.Epmd,
-        config: [hosts: [:node1@altair]],
-      ]
-    ]
+    hosts =
+      System.get_env("CLUSTER_HOSTS", "node1@DESKTOP-H6V1B8A")
+      |> String.split(",", trim: true)
+      |> Enum.map(&String.to_atom/1)
+
+    [horde_minimal_example: [strategy: Cluster.Strategy.Epmd, config: [hosts: hosts]]]
   end
 end

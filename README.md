@@ -120,21 +120,20 @@ Horde is built on delta-CRDTs. CRDTs (conflict-free replicated data types) are g
 
 ###Ejemplos de comandos
 ```elixir
-Vuelos.VueloDynamicSupervisor.create_vuelo(%{
-  id: 1,
-  aircraft_type: "A320",
-  origin: "EZE",
-  destination: "MAD",
+{:ok, id, _pid} = Vuelos.VueloDynamicSupervisor.create_vuelo(%{
+  aircraft_type: "A320", origin: "EZE", destination: "MAD",
   departure_at: DateTime.utc_now() |> DateTime.add(30, :day),
   offer_expires_at: DateTime.utc_now() |> DateTime.add(7, :day),
   seats: %{ventana: 60, pasillo: 60, entre_asientos: 60}
 })
 
-Vuelos.Vuelo.get(1)
+Vuelos.Vuelo.get(id)
 
-Vuelos.Vuelo.reserve(1, :ventana, 2)
+Vuelos.Vuelo.reserve(id, %{ventana: 2, pasillo: 1})
 
-Alertas.AlertaDynamicSupervisor.create_alerta(1,DateTime.utc_now() |> DateTime.add(30, :day) , nil, "EZE", "MAD", "Pedro")
+Alertas.AlertaDynamicSupervisor.create_alerta(DateTime.utc_now() |> DateTime.add(30, :day) , nil, "EZE", "MAD", "Pedro")
 
-Alertas.AlertaDynamicSupervisor.create_alerta(1, nil, 12, "EZE", "MAD", "Pedro")
+Alertas.AlertaDynamicSupervisor.create_alerta( nil, 12, "EZE", "MAD", "Pedro")
+
+:erpc.multicall(Node.list([:this]), IASC.Monitor, :stats, [], 2_000) 
 ```

@@ -9,7 +9,13 @@ defmodule Alertas.AlertaStore do
 
   # --- Escritura local ---
 
-  def put(%Alerta{} = alerta), do: Agent.update(__MODULE__, &Map.put(&1, alerta.id, alerta))
+  # No pisa una versión más nueva
+  def put(%Alerta{} = alerta),
+    do:
+      Agent.update(
+        __MODULE__,
+        &Map.update(&1, alerta.id, alerta, fn actual -> IASC.Version.newest(actual, alerta) end)
+      )
   def delete(id), do: Agent.update(__MODULE__, &Map.delete(&1, id))
 
   # --- Lectura local ---
@@ -41,5 +47,8 @@ defmodule Alertas.AlertaStore do
   def export, do: Agent.get(__MODULE__, & &1)
 
   def merge(remote) when is_map(remote),
-    do: Agent.update(__MODULE__, fn local -> Map.merge(remote, local) end)
+    do:
+      Agent.update(__MODULE__, fn local ->
+        Map.merge(local, remote, fn _id, l, r -> IASC.Version.newest(l, r) end)
+      end)
 end
