@@ -1,0 +1,155 @@
+defmodule Vuelos.VueloTest do
+  use ExUnit.Case
+
+  alias Vuelos.{Vuelo, VueloDynamicSupervisor}
+
+  defp crear_vuelo(seats) do
+    {:ok, id, _pid} =
+      VueloDynamicSupervisor.create_vuelo(%{
+        aircraft_type: "A320",
+        origin: "EZE",
+        destination: "MAD",
+        departure_at: DateTime.add(DateTime.utc_now(), 30, :day),
+        offer_expires_at: DateTime.add(DateTime.utc_now(), 7, :day),
+        seats: seats
+      })
+
+    on_exit(fn -> VueloDynamicSupervisor.delete_vuelo(id) end)
+    id
+  end
+
+  test "reservar no descuenta asientos y permite sobrevender" do
+    id = crear_vuelo(%{ventana: 1, pasillo: 0, entre_asientos: 0})
+
+    {:ok, r1} = Vuelo.reservar(id, "A")
+    {:ok, r2} = Vuelo.reservar(id, "B")
+    {:ok, r3} = Vuelo.reservar(id, "C")
+
+    assert length(Enum.uniq([r1, r2, r3])) == 3
+    assert Vuelo.get(id).seats.ventana == 1
+    assert {:ok, %{estado: :pendiente, persona: "A"}} = Vuelo.get_reserva(id, r1)
+  end
+
+  test "escenario del enunciado: A demora, B compra ventana, C compra pasillo" do
+    id = crear_vuelo(%{ventana: 1, pasillo: 1, entre_asientos: 0})
+
+    {:ok, a} = Vuelo.reservar(id, "A")
+    {:ok, b} = Vuelo.reservar(id, "B")
+
+    assert {:ok, %{estado: :confirmada, asientos: %{ventana: 1}}} =
+             Vuelo.elegir_asientos(id, b, %{ventana: 1})
+
+    {:ok, c} = Vuelo.reservar(id, "C")
+
+    # A pide ventana, ya no hay: la reserva sigue pendiente para volver a elegir
+    assert {:error, {:not_enough_seats, %{faltantes: %{ventana: 1}, disponibles: disp}}} =
+             Vuelo.elegir_asientos(id, a, %{ventana: 1})
+
+    assert disp == %{ventana: 0, pasillo: 1, entre_asientos: 0}
+    assert {:ok, %{estado: :pendiente}} = Vuelo.get_reserva(id, a)
+
+    assert {:ok, %{estado: :confirmada, asientos: %{pasillo: 1}}} =
+             Vuelo.elegir_asientos(id, c, %{pasillo: 1})
+
+    # Se vendió todo: el vuelo cierra y a A se le cancela la reserva
+    vuelo = Vuelo.get(id)
+    assert vuelo.seats == %{ventana: 0, pasillo: 0, entre_asientos: 0}
+    assert vuelo.estado == :cerrado
+    assert vuelo.motivo_cierre == :completo
+    assert {:ok, %{estado: :cancelada}} = Vuelo.get_reserva(id, a)
+    assert {:ok, %{estado: :confirmada}} = Vuelo.get_reserva(id, b)
+    assert {:error, :vuelo_cerrado} = Vuelo.elegir_asientos(id, a, %{pasillo: 1})
+    assert {:error, :vuelo_cerrado} = Vuelo.reservar(id, "D")
+  end
+
+  test "al vencer la oferta se cierra el vuelo y se cancelan las reservas pendientes" do
+    id = crear_vuelo(%{ventana: 5, pasillo: 5, entre_asientos: 5})
+    {:ok, pendiente} = Vuelo.reservar(id, "A")
+    {:ok, comprada} = Vuelo.reservar(id, "B")
+    {:ok, _} = Vuelo.elegir_asientos(id, comprada, %{pasillo: 1})
+
+    # Simula que pasó el tiempo de oferta y dispara el timer
+    pid = Vuelo.whereis(id)
+    :sys.replace_state(pid, &%{&1 | offer_expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
+    send(pid, :fin_oferta)
+
+    vuelo = Vuelo.get(id)
+    assert vuelo.estado == :cerrado
+    assert vuelo.motivo_cierre == :oferta_vencida
+    assert vuelo.reservas[pendiente].estado == :cancelada
+    assert vuelo.reservas[comprada].estado == :confirmada
+    assert Vuelos.VueloStore.get(id).estado == :cerrado
+  end
+
+  test "el timer no cierra el vuelo si la oferta todavía no venció" do
+    id = crear_vuelo(%{ventana: 1, pasillo: 0, entre_asientos: 0})
+    send(Vuelo.whereis(id), :fin_oferta)
+    assert Vuelo.get(id).estado == :abierto
+  end
+
+  test "un vuelo publicado con la oferta ya vencida se cierra al arrancar" do
+    {:ok, id, _pid} =
+      VueloDynamicSupervisor.create_vuelo(%{
+        aircraft_type: "E190",
+        origin: "EZE",
+        destination: "COR",
+        departure_at: DateTime.add(DateTime.utc_now(), 30, :day),
+        offer_expires_at: DateTime.add(DateTime.utc_now(), -1, :hour),
+        seats: %{ventana: 1, pasillo: 1, entre_asientos: 1}
+      })
+
+    on_exit(fn -> VueloDynamicSupervisor.delete_vuelo(id) end)
+
+    assert %{estado: :cerrado, motivo_cierre: :oferta_vencida} = Vuelo.get(id)
+    assert {:error, :vuelo_cerrado} = Vuelo.reservar(id, "A")
+  end
+
+  test "se pueden combinar tipos de asiento distintos en un mismo pedido" do
+    id = crear_vuelo(%{ventana: 2, pasillo: 2, entre_asientos: 1})
+    {:ok, r} = Vuelo.reservar(id, "P")
+
+    assert {:ok, %{asientos: %{ventana: 2, pasillo: 1}}} =
+             Vuelo.elegir_asientos(id, r, %{ventana: 2, pasillo: 1})
+
+    assert Vuelo.get(id).seats == %{ventana: 0, pasillo: 1, entre_asientos: 1}
+  end
+
+  test "errores: reserva confirmada, inexistente, pedido inválido y persona inválida" do
+    id = crear_vuelo(%{ventana: 2, pasillo: 0, entre_asientos: 0})
+    {:ok, r} = Vuelo.reservar(id, "P")
+
+    assert {:error, :invalid_request} = Vuelo.elegir_asientos(id, r, %{ventana: 0})
+    assert {:error, :invalid_request} = Vuelo.elegir_asientos(id, r, %{primera: 1})
+    assert {:error, :invalid_request} = Vuelo.elegir_asientos(id, r, %{cualquiera: 1})
+    assert {:ok, _} = Vuelo.elegir_asientos(id, r, %{ventana: 1})
+
+    assert {:error, {:reserva_no_pendiente, :confirmada}} =
+             Vuelo.elegir_asientos(id, r, %{ventana: 1})
+
+    assert {:error, :reserva_not_found} = Vuelo.elegir_asientos(id, "nope", %{ventana: 1})
+    assert {:error, :invalid_persona} = Vuelo.reservar(id, "")
+  end
+
+  test "las reservas se guardan en el store (para recuperarlas si cae el nodo)" do
+    id = crear_vuelo(%{ventana: 1, pasillo: 0, entre_asientos: 0})
+    {:ok, r} = Vuelo.reservar(id, "P")
+    {:ok, _} = Vuelo.elegir_asientos(id, r, %{ventana: 1})
+
+    stored = Vuelos.VueloStore.get(id)
+    assert %{estado: :confirmada, asientos: %{ventana: 1}} = stored.reservas[r]
+    assert stored.seats.ventana == 0
+  end
+
+  test "totalizar suma los contadores y toma el máximo de vuelos y alertas" do
+    base = %{reservas_por_intervalo: 0, compras_por_intervalo: 0, rechazos_por_intervalo: 0,
+            consultas_por_intervalo: 0, alertas_por_intervalo: 0, procesos: 0, memoria_mb: 0}
+    n1 = %{base | reservas_por_intervalo: 3, procesos: 100} |> Map.merge(%{vuelos: 2, alertas: 1})
+    n2 = %{base | reservas_por_intervalo: 2, procesos: 120} |> Map.merge(%{vuelos: 1, alertas: 1})
+
+    total = IASC.Monitor.totalizar([n1, n2])
+    assert total.reservas_por_intervalo == 5
+    assert total.procesos == 220
+    assert total.vuelos == 2
+    assert total.alertas == 1
+  end
+end

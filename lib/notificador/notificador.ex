@@ -31,6 +31,24 @@ defmodule Notificador.Notificador do
     end)
   end
 
+  @doc "Avisa a todos los que reservaron un vuelo que se cerró"
+  def vuelo_cerrado(%Vuelo{} = vuelo) do
+    for {_id, reserva} <- vuelo.reservas do
+      detalle =
+        case reserva.estado do
+          :confirmada -> "tu compra sigue confirmada (#{inspect(reserva.asientos)})"
+          :cancelada -> "tu reserva fue cancelada porque no elegiste asiento"
+        end
+
+      Logger.info(
+        "VUELO CERRADO para #{reserva.persona}: vuelo #{vuelo.id} " <>
+          "(#{vuelo.origin} -> #{vuelo.destination}, #{vuelo.motivo_cierre}), #{detalle}"
+      )
+    end
+
+    :ok
+  end
+
   def alerta_nueva(%Alerta{} = alerta) do
     Logger.info("Verificando alertas...")
 

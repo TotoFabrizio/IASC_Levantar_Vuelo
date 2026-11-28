@@ -3,6 +3,7 @@ defmodule Alertas.AlertaStore do
 
   alias Alertas.Alerta
   alias Vuelos.Vuelo
+  alias IASC.NodeObserver
 
   # Estado: %{id => %Alerta{}}
   def start_link(_opts), do: Agent.start_link(fn -> %{} end, name: __MODULE__)
@@ -20,8 +21,14 @@ defmodule Alertas.AlertaStore do
 
   # --- Lectura local ---
 
-  def get(id), do: Agent.get(__MODULE__, &Map.get(&1, id))
-  def all, do: Agent.get(__MODULE__, &Map.values/1)
+  def get(id) do
+    IASC.Monitor.evento(:consultas)
+    Agent.get(__MODULE__, &Map.get(&1, id))
+  end
+  def all do
+    IASC.Monitor.evento(:consultas)
+    Agent.get(__MODULE__, &Map.values/1)
+  end
 
   def by_persona(persona), do: Enum.filter(all(), &(&1.persona == persona))
 
@@ -35,16 +42,19 @@ defmodule Alertas.AlertaStore do
   # --- Replicación ---
 
   def replicate(%Alerta{} = alerta),
-    do: :rpc.multicall(Node.list(), __MODULE__, :put, [alerta], 5_000)
+    do: :erpc.multicast(NodeObserver.app_nodes(), __MODULE__, :put, [alerta])
 
   def delete_everywhere(id) do
     delete(id)
-    :rpc.multicall(Node.list(), __MODULE__, :delete, [id], 5_000)
+    :erpc.multicast(NodeObserver.app_nodes(), __MODULE__, :delete, [id])
   end
 
   # --- Sincronización de nodos nuevos ---
 
-  def export, do: Agent.get(__MODULE__, & &1)
+  def export do
+    IASC.Monitor.evento(:consultas)
+    Agent.get(__MODULE__, & &1)
+  end
 
   def merge(remote) when is_map(remote),
     do:

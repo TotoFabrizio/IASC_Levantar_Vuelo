@@ -29,6 +29,11 @@ iex -sname node1 --cookie some_cookie -S mix
 
 this will start the cluster, with just one cluster member, if you want to add more nodes, just add them with a sname, and using the same cookie you set to the first node, otherwise, the nodes won't be able to connect each other.
 
+Los nodos se descubren solos con libcluster, sin hostnames fijos. La estrategia se elige con `CLUSTER_STRATEGY`:
+
+- `gossip` (default en Linux/macOS/Docker): UDP multicast en `233.252.1.32:45892`. Sirve entre máquinas o contenedores. Con varias interfaces de red: `GOSSIP_MULTICAST_IF=<ip>`.
+- `local` (default en Windows): conecta todos los nodos registrados en el epmd de la máquina. En Windows solo un nodo por máquina puede escuchar el puerto de gossip, por eso se usa esta.
+
 If we want to run more than one node, we can do this by running also the `node_*.sh` scripts that are found on the root of this project and also the `observer_node.sh` that we have to add another node, where we can just run the `observer` for Elixir using `:observer.start()`
 
 #### Stress tests
@@ -118,7 +123,7 @@ Horde is built on delta-CRDTs. CRDTs (conflict-free replicated data types) are g
 
 
 
-###Ejemplos de comandos
+### Ejemplos de comandos
 ```elixir
 {:ok, id, _pid} = Vuelos.VueloDynamicSupervisor.create_vuelo(%{
   aircraft_type: "A320", origin: "EZE", destination: "MAD",
@@ -129,9 +134,15 @@ Horde is built on delta-CRDTs. CRDTs (conflict-free replicated data types) are g
 
 Vuelos.Vuelo.get(id)
 
-Vuelos.Vuelo.reserve(id, %{ventana: 2, pasillo: 1})
+# Fase 1: reservar (sin asiento; se puede sobrevender)
+{:ok, reserva_id} = Vuelos.Vuelo.reservar(id, "Pedro")
 
-Alertas.AlertaDynamicSupervisor.create_alerta(DateTime.utc_now() |> DateTime.add(30, :day) , nil, "EZE", "MAD", "Pedro")
+# Fase 2: elegir asientos -> confirma la compra (o error para volver a elegir)
+Vuelos.Vuelo.elegir_asientos(id, reserva_id, %{ventana: 2, pasillo: 1})
+
+Vuelos.Vuelo.get_reserva(id, reserva_id)
+
+Alertas.AlertaDynamicSupervisor.create_alerta(DateTime.utc_now() |> DateTime.add(30, :day) , nil, "EZE", "MAD", "Matias")
 
 Alertas.AlertaDynamicSupervisor.create_alerta( nil, 12, "EZE", "MAD", "Pedro")
 

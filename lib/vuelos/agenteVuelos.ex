@@ -3,6 +3,7 @@ defmodule Vuelos.VueloStore do
 
   alias Vuelos.Vuelo
   alias Alertas.Alerta
+  alias IASC.NodeObserver
 
   # Estado: %{id => %Vuelo{}}
   def start_link(_opts) do
@@ -22,11 +23,18 @@ defmodule Vuelos.VueloStore do
 
   # --- Lectura ---
 
-  def get(id), do: Agent.get(__MODULE__, &Map.get(&1, id))
+  def get(id) do
+    IASC.Monitor.evento(:consultas)
+    Agent.get(__MODULE__, &Map.get(&1, id))
+  end
 
-  def all, do: Agent.get(__MODULE__, &Map.values/1)
+  def all do
+    IASC.Monitor.evento(:consultas)
+    Agent.get(__MODULE__, &Map.values/1)
+  end
 
   def by_route(origin, destination) do
+    IASC.Monitor.evento(:consultas)
     Agent.get(__MODULE__, fn flights ->
       flights
       |> Map.values()
@@ -35,32 +43,34 @@ defmodule Vuelos.VueloStore do
   end
 
   def with_active_offer do
-    now = DateTime.utc_now()
-
+    IASC.Monitor.evento(:consultas)
     Agent.get(__MODULE__, fn flights ->
       flights
       |> Map.values()
-      |> Enum.filter(fn f -> DateTime.compare(now, f.offer_expires_at) == :lt end)
+      |> Enum.filter(fn f -> f.estado == :abierto end)
     end)
   end
 
   # Vuelos que cumplen una alerta (misma ruta y coincide la fecha y/o el mes)
-  def by_alerta(%Alerta{} = alerta),
-    do: Enum.filter(all(), &Alerta.coincide?(alerta, &1))
-
+  def by_alerta(%Alerta{} = alerta) do
+    Enum.filter(with_active_offer(), &Alerta.coincide?(alerta, &1))
+  end
   # --- Replicación ---
 
   def replicate(%Vuelo{} = vuelo),
-    do: :rpc.multicall(Node.list(), __MODULE__, :put, [vuelo], 5_000)
+    do: :erpc.multicast(NodeObserver.app_nodes(), __MODULE__, :put, [vuelo])
 
   def delete_everywhere(id) do
     delete(id)
-    :rpc.multicall(Node.list(), __MODULE__, :delete, [id], 5_000)
+    :erpc.multicast(NodeObserver.app_nodes(), __MODULE__, :delete, [id])
   end
 
   # --- Sincronización entre nodos ---
 
-  def export, do: Agent.get(__MODULE__, & &1)
+  def export do
+    IASC.Monitor.evento(:consultas)
+    Agent.get(__MODULE__, & &1)
+  end
 
   def merge(remote) when is_map(remote) do
     Agent.update(__MODULE__, fn local ->

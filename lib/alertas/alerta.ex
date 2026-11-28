@@ -64,7 +64,7 @@ defmodule Alertas.Alerta do
   def coincide?(_alerta, _vuelo), do: false
 
   defp fecha_coincide?(nil, _salida), do: false
-  defp fecha_coincide?(date, salida), do: DateTime.compare(date, salida) == :eq
+  defp fecha_coincide?(date, salida), do: Date.compare(DateTime.to_date(date), DateTime.to_date(salida)) == :eq
 
   defp mes_coincide?(nil, _salida), do: false
   defp mes_coincide?(month, salida), do: salida.month == month
@@ -95,8 +95,13 @@ defmodule Alertas.Alerta do
           persona: persona
         })
 
+
+    if(!AlertaStore.get(id)) do
+      IASC.Monitor.evento(:alertas)
+      Notificador.alerta_nueva(state)
+    end
+
     AlertaStore.put(state)
-    Notificador.alerta_nueva(state)
     {:ok, state, {:continue, :replicate}}
   end
 

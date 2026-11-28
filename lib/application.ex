@@ -7,8 +7,7 @@ defmodule IascHordeExample.Application do
 
   @impl true
   def start(_type, _args) do
-    children = [
-      {Cluster.Supervisor, [topologies(), [name: MinimalExample.ClusterSupervisor]]}, #libcluster
+    children = [ #libcluster
       IASC.HordeRegistry,
 
       {Vuelos.VueloStore, []},
@@ -27,6 +26,7 @@ defmodule IascHordeExample.Application do
         },
 
       IASC.NodeObserver.Supervisor, # node supervisor. Not from Horde
+      {Cluster.Supervisor, [topologies(), [name: IASC.ClusterSupervisor]]},
     ]
 
     # See https://hexdocs.pm/elixir/Supervisor.html for other strategies and supported options
@@ -34,12 +34,32 @@ defmodule IascHordeExample.Application do
     Supervisor.start_link(children, opts)
   end
 
+  # Descubrimiento de nodos sin hostnames fijos: para escalar alcanza con levantar otro
+  # nodo con la misma cookie. CLUSTER_STRATEGY elige la estrategia:
+  #
+  # - "gossip": cada nodo anuncia su nombre por UDP multicast (233.252.1.32:45892) y se
+  #   conecta a los que escucha. Es la que sirve entre máquinas/contenedores. Si hay varias
+  #   interfaces de red se puede fijar una con GOSSIP_MULTICAST_IF=<ip>.
+  # - "local": se conecta a todos los nodos registrados en el epmd de esta máquina.
+  #
+  # En Windows Erlang ignora `reuseaddr` en UDP, así que solo un nodo por máquina puede
+  # escuchar el puerto de gossip (el segundo falla con :eaddrinuse). Por eso ahí el
+  # default es "local"; en Linux/macOS/Docker es "gossip".
   defp topologies do
-    hosts =
-      System.get_env("CLUSTER_HOSTS", "node1@DESKTOP-H6V1B8A")
-      |> String.split(",", trim: true)
-      |> Enum.map(&String.to_atom/1)
+    default = if match?({:win32, _}, :os.type()), do: "local", else: "gossip"
 
-    [horde_minimal_example: [strategy: Cluster.Strategy.Epmd, config: [hosts: hosts]]]
+    case System.get_env("CLUSTER_STRATEGY", default) do
+      "local" ->
+        [vuelos: [strategy: Cluster.Strategy.LocalEpmd]]
+
+      "gossip" ->
+        config =
+          case System.get_env("GOSSIP_MULTICAST_IF") do
+            nil -> []
+            ip -> [multicast_if: ip]
+          end
+
+        [vuelos: [strategy: Cluster.Strategy.Gossip, config: config]]
+    end
   end
 end

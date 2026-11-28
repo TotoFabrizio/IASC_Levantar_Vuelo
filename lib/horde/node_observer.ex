@@ -52,4 +52,8 @@ defmodule IASC.NodeObserver do
   defp observer_node?(node) do
     node |> Atom.to_string() |> String.starts_with?("observer@")
   end
+
+  def app_nodes do
+    for {_name, nodo} <- Horde.Cluster.members(HordeSupervisor), do: nodo
+  end
 end

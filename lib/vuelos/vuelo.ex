@@ -9,7 +9,17 @@ defmodule Vuelos.Vuelo do
   @required [:id, :aircraft_type, :origin, :destination, :departure_at, :offer_expires_at, :seats]
 
   @enforce_keys @required
-  defstruct @required ++ [:updated_at, :origin_node]
+  # `seats`: asientos todavía disponibles por tipo.
+  # `reservas`: %{reserva_id => %{id, persona, estado, asientos, creada_at}}, donde
+  #   estado es :pendiente (reservó, sin asiento), :confirmada (eligió asientos = compra)
+  #   o :cancelada (el vuelo cerró antes de que eligiera asientos).
+  # `estado`: :abierto | :cerrado. `motivo_cierre`: :oferta_vencida | :completo.
+  defstruct @required ++
+              [reservas: %{}, estado: :abierto, motivo_cierre: nil, updated_at: nil, origin_node: nil]
+
+  # Process.send_after acepta como máximo 2^32 - 1 ms (~49 días): las ofertas más largas
+  # se reprograman en tramos.
+  @max_timer_ms 4_294_967_295
 
   @doc "ID aleatorio, único entre nodos y reinicios"
   def new_id, do: :crypto.strong_rand_bytes(8) |> Base.url_encode64(padding: false)
@@ -66,7 +76,25 @@ defmodule Vuelos.Vuelo do
 
   # --- API cliente ---
 
-  def reserve(id, %{} = pedido), do: GenServer.call(via(id), {:reserve, pedido})
+  @doc """
+  Fase 1: reserva el vuelo para `persona`, sin elegir asiento. No hay límite de cupo
+  (se permite sobrevender): los asientos recién se descuentan al elegirlos.
+  Devuelve `{:ok, reserva_id}`.
+  """
+  def reservar(id, persona), do: GenServer.call(via(id), {:reservar, persona})
+
+  @doc """
+  Fase 2: elige los asientos de una reserva pendiente y, si están disponibles, confirma
+  la compra. `pedido` es un mapa con cantidades por tipo, p. ej.
+  `%{ventana: 2, pasillo: 1}`.
+  Si no alcanzan, la reserva sigue pendiente y se devuelve
+  `{:error, {:not_enough_seats, %{faltantes: ..., disponibles: ...}}}` para volver a elegir.
+  """
+  def elegir_asientos(id, reserva_id, %{} = pedido),
+    do: GenServer.call(via(id), {:elegir_asientos, reserva_id, pedido})
+
+  def get_reserva(id, reserva_id), do: GenServer.call(via(id), {:get_reserva, reserva_id})
+
   def get(id), do: GenServer.call(via(id), :get)
 
   @doc "Pide al proceso (local) que adopte la versión más nueva del store"
@@ -82,9 +110,38 @@ defmodule Vuelos.Vuelo do
     # Si el proceso fue reiniciado, recupera el estado guardado (con los asientos ya descontados)
     state = VueloStore.get(id) || build_state(datos)
 
+    if(!VueloStore.get(id)) do
+      Notificador.vuelo_nuevo(state)
+    end
+
     VueloStore.put(state)
-    Notificador.vuelo_nuevo(state)
-    {:ok, state, {:continue, :replicate}}
+    {:ok, state, {:continue, :iniciar_cierre}}
+  end
+
+  # Al reiniciarse en otro nodo vuelve a programar el cierre a partir del estado guardado.
+  # Si la oferta ya venció (p. ej. mientras el proceso estaba caído), cierra antes de
+  # atender cualquier mensaje.
+  @impl true
+  def handle_continue(:iniciar_cierre, %{estado: :abierto} = state) do
+    if expired?(state) do
+      {:noreply, cerrar(state, :oferta_vencida), {:continue, :replicate}}
+    else
+      programar_cierre(state)
+      {:noreply, state, {:continue, :replicate}}
+    end
+  end
+
+  def handle_continue(:iniciar_cierre, state), do: {:noreply, state, {:continue, :replicate}}
+
+  def handle_continue(:replicate, state) do
+    VueloStore.replicate(state)
+    {:noreply, state}
+  end
+
+  # Solo se llama con vuelos abiertos (desde :iniciar_cierre y :fin_oferta)
+  defp programar_cierre(%{estado: :abierto} = state) do
+    ms = DateTime.diff(state.offer_expires_at, DateTime.utc_now(), :millisecond)
+    Process.send_after(self(), :fin_oferta, ms |> max(0) |> min(@max_timer_ms))
   end
 
   defp build_state(datos) do
@@ -95,9 +152,7 @@ defmodule Vuelos.Vuelo do
       destination: datos.destination,
       departure_at: a_minuto(datos.departure_at),
       offer_expires_at: a_minuto(datos.offer_expires_at),
-      seats: Map.take(datos.seats, @seat_types),
-      updated_at: nil,
-      origin_node: nil
+      seats: Map.take(datos.seats, @seat_types)
     ))
   end
 
@@ -106,26 +161,101 @@ defmodule Vuelos.Vuelo do
   end
 
   @impl true
-  def handle_continue(:replicate, state) do
-    VueloStore.replicate(state)
-    {:noreply, state}
-  end
-
-  @impl true
   def handle_call(:get, _from, state), do: {:reply, state, state}
 
-  def handle_call({:reserve, pedido}, _from, state) do
-    with :ok <- validar_pedido(pedido),
-        :ok <- validar_oferta(state),
-        :ok <- validar_disponibilidad(state.seats, pedido) do
-      new_seats = Map.merge(state.seats, pedido, fn _tipo, disponibles, pedidos -> disponibles - pedidos end)
-      new_state = IASC.Version.stamp(%{state | seats: new_seats})
+  def handle_call({:get_reserva, reserva_id}, _from, state) do
+    case Map.fetch(state.reservas, reserva_id) do
+      {:ok, reserva} -> {:reply, {:ok, reserva}, state}
+      :error -> {:reply, {:error, :reserva_not_found}, state}
+    end
+  end
 
-      VueloStore.put(new_state)
-      IASC.Monitor.reserva()
-      {:reply, {:ok, new_state}, new_state, {:continue, :replicate}}
+  # Fase 1: solo registra la reserva pendiente, no toca los asientos.
+  def handle_call({:reservar, persona}, _from, state) do
+    with :ok <- validar_abierto(state),
+         :ok <- validar_persona(persona),
+         :ok <- validar_oferta(state) do
+      reserva = %{
+        id: new_id(),
+        persona: persona,
+        estado: :pendiente,
+        asientos: nil,
+        creada_at: DateTime.utc_now()
+      }
+
+      new_state = guardar(%{state | reservas: Map.put(state.reservas, reserva.id, reserva)})
+      IASC.Monitor.evento(:reservas)
+      {:reply, {:ok, reserva.id}, new_state, {:continue, :replicate}}
     else
-      {:error, _} = error -> {:reply, error, state}
+      {:error, _} = error ->
+        IASC.Monitor.evento(:rechazos)
+        {:reply, error, state}
+    end
+  end
+
+  # Fase 2: asigna asientos y confirma la compra. Si no alcanzan, la reserva sigue
+  # pendiente para que el usuario vuelva a elegir.
+  def handle_call({:elegir_asientos, reserva_id, pedido}, _from, state) do
+    with :ok <- validar_abierto(state),
+         {:ok, reserva} <- reserva_pendiente(state, reserva_id),
+         :ok <- validar_oferta(state),
+         :ok <- validar_pedido(pedido),
+         :ok <- validar_disponibilidad(state.seats, pedido) do
+      new_seats = Map.merge(state.seats, pedido, fn _tipo, disp, tomados -> disp - tomados end)
+      reserva = %{reserva | estado: :confirmada, asientos: pedido}
+
+      new_state = %{state | seats: new_seats, reservas: Map.put(state.reservas, reserva_id, reserva)}
+
+      Logger.info("Compra confirmada: #{reserva.persona} en vuelo #{state.id} #{inspect(pedido)}")
+
+      # Si con esta compra se vendieron todos los asientos, el vuelo se cierra
+      new_state =
+        if completo?(new_state), do: cerrar(new_state, :completo), else: guardar(new_state)
+      IASC.Monitor.evento(:compras)
+      {:reply, {:ok, reserva}, new_state, {:continue, :replicate}}
+    else
+      {:error, _} = error ->
+        IASC.Monitor.evento(:rechazos)
+        {:reply, error, state}
+    end
+  end
+
+  # Versiona y guarda en el store local (la réplica a otros nodos la hace :replicate)
+  defp guardar(state) do
+    new_state = IASC.Version.stamp(state)
+    VueloStore.put(new_state)
+    new_state
+  end
+
+  defp completo?(state), do: Enum.all?(state.seats, fn {_tipo, n} -> n == 0 end)
+
+  # Cierra el vuelo: cancela las reservas que no eligieron asiento y notifica a todos
+  # los que reservaron (con compra confirmada o no).
+  defp cerrar(state, motivo) do
+    reservas =
+      Map.new(state.reservas, fn
+        {id, %{estado: :pendiente} = r} -> {id, %{r | estado: :cancelada}}
+        par -> par
+      end)
+
+    new_state = guardar(%{state | estado: :cerrado, motivo_cierre: motivo, reservas: reservas})
+
+    Logger.info("Vuelo #{state.id} cerrado (#{motivo})")
+    Notificador.vuelo_cerrado(new_state)
+    new_state
+  end
+
+  defp validar_abierto(%{estado: :abierto}), do: :ok
+  defp validar_abierto(_), do: {:error, :vuelo_cerrado}
+
+  defp validar_persona(persona) when is_binary(persona) and persona != "", do: :ok
+  defp validar_persona(_), do: {:error, :invalid_persona}
+
+  defp reserva_pendiente(state, reserva_id) do
+    case Map.fetch(state.reservas, reserva_id) do
+      {:ok, %{estado: :pendiente} = reserva} -> {:ok, reserva}
+      {:ok, %{estado: estado}} -> {:error, {:reserva_no_pendiente, estado}}
+      :error -> {:error, :reserva_not_found}
     end
   end
 
@@ -142,11 +272,13 @@ defmodule Vuelos.Vuelo do
 
   defp validar_disponibilidad(seats, pedido) do
     faltantes =
-      for {tipo, n} <- pedido, Map.get(seats, tipo, 0) < n, into: %{} do
-        {tipo, n - Map.get(seats, tipo, 0)}
+      for {tipo, n} <- pedido, seats[tipo] < n, into: %{} do
+        {tipo, n - seats[tipo]}
       end
 
-    if faltantes == %{}, do: :ok, else: {:error, {:not_enough_seats, faltantes}}
+    if faltantes == %{},
+      do: :ok,
+      else: {:error, {:not_enough_seats, %{faltantes: faltantes, disponibles: seats}}}
   end
 
 
@@ -158,6 +290,17 @@ defmodule Vuelos.Vuelo do
       when reason in [:name_conflict, {:shutdown, :name_conflict}] do
     Logger.warning("Conflicto de nombre, termina el proceso duplicado: #{inspect(state.id)}")
     {:stop, {:shutdown, :name_conflict}, state}
+  end
+
+  # Timer de fin de oferta. Si todavía no venció (oferta de más de ~49 días, o el reloj
+  # se adelantó), reprograma; si el vuelo ya estaba cerrado, lo ignora.
+  def handle_info(:fin_oferta, %{estado: :abierto} = state) do
+    if expired?(state) do
+      {:noreply, cerrar(state, :oferta_vencida), {:continue, :replicate}}
+    else
+      programar_cierre(state)
+      {:noreply, state}
+    end
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
