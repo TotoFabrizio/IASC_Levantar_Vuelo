@@ -1,129 +1,85 @@
-# IascHordeExample
+# TP Levantar Vuelo
 
-**Small example using Horde**
+## Arquitectura
 
-## Installation
+Se decidió utilizar el modelo de actores ya que, como los actores son procesos totalmente independientes unos de otros, no tenemos problemas de concurrencia en lo que sería la memoria compartida. Además, se eligió el modelo de actores ya que, como los actores atienden de a un mensaje por vez, resolvemos el problema de que dos personas compren asientos a la vez sin el uso de transacciones o locks.
 
-If [available in Hex](https://hex.pm/docs/publish), the package can be installed
-by adding `iasc_elixir_horde_minimal_example` to your list of dependencies in `mix.exs`:
+Se decidió darle prioridad a los aspectos de disponibilidad y tolerancia a la partición; esta última no entraba en la discusión por el hecho de tratarse de un dominio distribuido, pero elegimos disponibilidad sobre consistencia ya que consideramos que poder responder a las peticiones era más importante que evitar sobrevender vuelos o perder ciertos registros cuando se resolvieran los conflictos.
 
-```elixir
-def deps do
-  [
-    {:iasc_elixir_horde_minimal_example, "~> 0.1.0"}
-  ]
-end
+Los datos son únicamente manipulados por los procesos a los que les pertenecen, es decir, el proceso que corresponde a un vuelo va a ser el único que va a poder modificar su estado. Luego, el estado es replicado de forma optimista al resto de los nodos; esto se realizó de esta manera con el objetivo de responderles a los usuarios de forma rápida, a costa de que el estado no sea consistente entre todos los nodos de forma inmediata.
+
+Los conflictos que podrían llegar a presentarse cuando dos clusters se conectan entre sí se resuelven manteniendo aquel estado que fue actualizado más recientemente, utilizando fecha y hora como referencia. Si bien esto no es necesariamente lo más óptimo, teniendo en cuenta que los relojes pueden diferir debido a temas de sincronización o pueden dar saltos debido a las sincronizaciones por el protocolo NTP, consideramos que para este requerimiento era una solución sencilla de implementar y que resolvía el problema en este caso.
+
+Ante la caída de un nodo, Horde la detecta y reinicia los procesos en otros nodos. Cuando estos procesos son iniciados, recuperan su estado desde los agents. Cuando se recupera un nodo, el mismo se conectará al cluster, los procesos que le pertenecían se iniciarán en él y les pedirá a los nodos del cluster que le pasen sus estados con el objetivo de armar el propio. Para ello existen procesos sincronizadores que se ocupan de que, cada vez que un nodo se conecta, se comuniquen su estado entre ellos y se resuelvan los conflictos, si es que existieran.
+
+## Árbol de supervisión
+
+```mermaid
+  graph TD
+    root["IascHordeExample.Supervisor<br/>one_for_one"]
+    root --> reg["IASC.HordeRegistry"]
+    root --> vs["Vuelos.VueloStore (Agent)"]
+    root --> as["Alertas.AlertaStore (Agent)"]
+    root --> vsync["Vuelos.Sync"]
+    root --> async["Alertas.Sync"]
+    root --> notif["Notificador.Notificador"]
+    root --> mon["IASC.Monitor"]
+    root --> hsup["IASC.HordeSupervisor<br/>Horde.DynamicSupervisor"]
+    root --> nosup["IASC.NodeObserver.Supervisor"]
+    root --> cl["IASC.ClusterSupervisor (libcluster)"]
+    hsup --> vuelo["Vuelos.Vuelo × N (transient)"]
+    hsup --> alerta["Alertas.Alerta × N (transient)"]
+    nosup --> obs["IASC.NodeObserver"]
+    cl --> top["Topología :vuelos<br/>Gossip / LocalEpmd"]
 ```
 
-Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
-and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
-be found at <https://hexdocs.pm/iasc_elixir_horde_minimal_example>.
+## Componentes
 
-## How to start it?
+El sistema cuenta con 7 componentes con los cuales podremos interactuar. Ellos son: `Vuelo`, `VueloStore`, `VueloDynamicSupervisor`, `Alerta`, `AlertaStore`, `AlertaDynamicSupervisor` y `Monitor`.
 
-Just run the following command:
+`VueloDynamicSupervisor` y `AlertaDynamicSupervisor` no son supervisores propiamente dichos, ya que la supervisión la hace el supervisor de Horde: son módulos que se usan para crear o eliminar los procesos que les corresponden. Los stores se utilizan principalmente para consultar los vuelos y alertas existentes. `Monitor` se utiliza para consultar el estado de un nodo o de todo el cluster. `Vuelo` se utiliza para el resto de las interacciones con un vuelo, como reservarlo y elegir asientos, y `Alerta` para consultar una alerta.
+
+También contamos con otros componentes que no serán utilizados por los usuarios, como los procesos de sincronización.
+
+La comunicación se realiza completamente a través del intercambio de mensajes propios de OTP, utilizando `:erpc.multicast` o `:erpc.multicall` para realizar el broadcast al resto de los nodos. En esta etapa del proyecto el broadcast es *best-effort* (sin reintentos ni confirmación de entrega), ya que suponemos que no tendremos problemas de red y que todos los mensajes van a llegar. Si aun así se perdiera un mensaje de réplica mientras los nodos siguen conectados, la diferencia se corrige recién con la próxima modificación de ese vuelo o alerta (que replica el estado completo) o cuando el nodo se reconecte, ya que los procesos sincronizadores solo actúan cuando un nodo se conecta al cluster.
+
+## Cómo iniciar la app con Docker
 
 ```bash
-iex -sname node1 --cookie some_cookie -S mix
+  # Levantar la app
+  docker compose up --build --scale app=3
+
+  # Conectarse a la app
+  docker compose exec app bin/iasc_elixir_horde_minimal_example remote
+
+  # Conectarse a una réplica en particular (por defecto se usa la 1)
+  docker compose exec --index 2 app bin/iasc_elixir_horde_minimal_example remote
 ```
 
-this will start the cluster, with just one cluster member, if you want to add more nodes, just add them with a sname, and using the same cookie you set to the first node, otherwise, the nodes won't be able to connect each other.
+### Escalar manualmente
 
-Los nodos se descubren solos con libcluster, sin hostnames fijos. La estrategia se elige con `CLUSTER_STRATEGY`:
+```bash
+# Escalar hacia arriba desde los 3 nodos iniciales
+docker compose up -d --no-recreate --scale app=5
 
-- `gossip` (default en Linux/macOS/Docker): UDP multicast en `233.252.1.32:45892`. Sirve entre máquinas o contenedores. Con varias interfaces de red: `GOSSIP_MULTICAST_IF=<ip>`.
-- `local` (default en Windows): conecta todos los nodos registrados en el epmd de la máquina. En Windows solo un nodo por máquina puede escuchar el puerto de gossip, por eso se usa esta.
-
-If we want to run more than one node, we can do this by running also the `node_*.sh` scripts that are found on the root of this project and also the `observer_node.sh` that we have to add another node, where we can just run the `observer` for Elixir using `:observer.start()`
-
-#### Stress tests
-
-We have a small utility process, to spawn tasks to just do some random processing and then just make these process to die and terminate eventually. This is done by the `RelaxedProcessesSpawner` process, that we can call using `perform/2`. This function will spawn `n` processes with `m` ttl. The startegy that these spawned processes are distributed, is mainly based on the HordeSupervisor strategy.
-
-an example that will spawn 20 `SleepProcess` with 20 seconds of ttl is with the following command on an iex in the cluster.
-
-```elixir
-n = 20
-RelaxedProcessesSpawner.start_link_create(n, 20) #will create 20 Relaxed Process and then just make them wait 20 secs to generate a random number
-RelaxedProcessesSpawner.start_link_stress_them(n)
-
-## Run this to terminate them
-RelaxedProcessesSpawner.start_link_stop(20)
+# Escalar hacia abajo desde los 5 nodos del escalado
+docker compose up -d --no-recreate --scale app=2
 ```
 
-### What's Horde?
+## Cómo iniciar la app sin Docker
 
-Horde is a distributed supervisor and a distributed registry. Horde was inspired very heavily by Swarm and built to address some perceived shortcomings of Swarm’s design.
+Abrir una terminal por nodo y ejecutar en cada una un script distinto (`node_1.sh`, `node_2.sh`, `node_3.sh`). Todos usan la misma cookie, y los nodos se descubren y se conectan solos con libcluster: en Windows con `LocalEpmd` y en Linux/macOS con `Gossip`.
 
-You should use Horde when you want a global supervisor (or global registry, or some combination of the two) that supports automatic fail-over, dynamic cluster membership, and graceful node shutdown.
+Para inspeccionar el cluster, `observer_node.sh` levanta un nodo oculto sin la app. Desde ese nodo hay que conectarse a alguno de los nodos (por ejemplo `Node.connect(:"node1@<host>")`) y luego ejecutar `:observer.start()`.
 
-### Features and differences between Horde and Swarm
+## Correr los tests
 
-Horde mirrors the API of Elixir’s Supervisor and Registry as much as possible, and in fact it runs its own Supervisor per node, distributing processes among the cluster’s nodes using a simple hash function (ala Swarm).
-
-Aside from some additional code to glue together supervisors into a distributed supervisor, Horde should be a drop-in replacement for Elixir’s Supervisor or Registry.
-
-While Swarm’s global process registry blurs the line between a registry and a supervisor (for example, using `register_name/5`, Swarm will start and restart a process for you, but not otherwise supervise your process), Horde maintains a strict separation of supervisor from registry.
-
-This is the biggest difference between Swarm and Horde and resolves some problems stemming from Swarm’s blurring of these concepts.
-
-Thus, Horde provides both Horde.Supervisor and Horde.Registry
-
-### How to send message to the supervised processes by horde??
-
-At some point you’re going to start multiple processes under a distributed supervisor, and you’ll want to communicate with them. The question is: how? 
-
-With a normal application, you would name your processes (which is called “registering” them), and then refer to them by that name.
-
-For the example we have on this minimal example it'd be something like:
-
-```elixir
-GenServer.call(PongWorker, :ping)
+```bash
+  mix test
 ```
 
-But this mechanism is scoped to a single node. If you know where a process is running, then you can just pass the node where this process is currently in an extra argument:
+## Ejemplos de comandos
 
-```elixir
-GenServer.call({PongWorker, node}, :ping)
-```
-
-But the main issue lies on that we need to know where Horde is going to spawn our `PongWorker` process, also, Horde starts the new process on a random node, o how can you know which node your process is running on to address it with `{name, node}`? The answer is: we need to use `Horde.Registry`.
-
-`Horde.Registry` is a distributed process registry. That means that you can register a process with it, and then access that process from any location in your cluster.
-
-There are a couple of ways you can do this. 
-
-For example, you can call `Horde.Registry.register(registry, :foo)` from within a process (eg, the init/1 callback of a GenServer) to register it. The pid of this process can then be found by calling 
-
-```elixir
-Horde.Registry.lookup(registry, :foo)
-```
-
-from any node in the cluster. This will work, but there is a nicer approach. We just can use the `via_tuple` in order to get a tuple that will be used to know exactly the process is found and then just call it, once we have its id, it's going to be as calling a process on the cluster. 
-
-```elixir
-tuple = IascHordeExample.PongWorker.Starter.via_tuple(PongWorker)
-# {:via, Horde.Registry, {HordeRegistry, Elixir.PongWorker}}
-# {:via, Horde.Registry, {IascHordeExample.HordeRegistry, Elixir.PongWorker}}
-pid = GenServer.whereis(tuple)
-GenServer.call(pid, :ping)
-```
-
-#### OTP and Horde
-
-One of the best things about Horde is that its Supervisor and Registry both function as OTP building blocks in a way you’re familiar with. This means that common OTP patterns can be utilized with Horde to build distributed supervision trees of arbitrary complexity combined with distributed registries. I’ve included a supervision tree diagram here for illustration.
-
-![](/img/diagram.jpg)
-
-Horde.Supervisor and Horde.Registry are just two new tools in your OTP toolbox.
-
-### what's behind the scenes?
-
-Horde is built on delta-CRDTs. CRDTs (conflict-free replicated data types) are guaranteed to converge (eventually, but Horde communicates aggressively to keep divergences to a minimum)
-
-
-
-### Ejemplos de comandos
 ```elixir
 {:ok, id, _pid} = Vuelos.VueloDynamicSupervisor.create_vuelo(%{
   aircraft_type: "A320", origin: "EZE", destination: "MAD",
@@ -134,17 +90,25 @@ Horde is built on delta-CRDTs. CRDTs (conflict-free replicated data types) are g
 
 Vuelos.Vuelo.get(id)
 
-# Fase 1: reservar (sin asiento; se puede sobrevender)
+#reservar (sin asiento; se puede sobrevender)
 {:ok, reserva_id} = Vuelos.Vuelo.reservar(id, "Pedro")
 
-# Fase 2: elegir asientos -> confirma la compra (o error para volver a elegir)
+#elegir asientos -> confirma la compra (o error para volver a elegir)
 Vuelos.Vuelo.elegir_asientos(id, reserva_id, %{ventana: 2, pasillo: 1})
 
 Vuelos.Vuelo.get_reserva(id, reserva_id)
 
-Alertas.AlertaDynamicSupervisor.create_alerta(DateTime.utc_now() |> DateTime.add(30, :day) , nil, "EZE", "MAD", "Matias")
+# Vuelos con la oferta abierta
+Vuelos.VueloStore.with_active_offer()
 
-Alertas.AlertaDynamicSupervisor.create_alerta( nil, 12, "EZE", "MAD", "Pedro")
+# Alerta por fecha y alerta por mes
+{:ok, alerta_id, _pid} = Alertas.AlertaDynamicSupervisor.create_alerta(DateTime.utc_now() |> DateTime.add(30, :day), nil, "EZE", "MAD", "Matias")
 
-:erpc.multicall(Node.list([:this]), IASC.Monitor, :stats, [], 2_000) 
+Alertas.AlertaDynamicSupervisor.create_alerta(nil, 12, "EZE", "MAD", "Pedro")
+
+Alertas.Alerta.get(alerta_id)
+
+Alertas.AlertaStore.by_persona("Pedro")
+
+IASC.Monitor.stats_cluster()
 ```

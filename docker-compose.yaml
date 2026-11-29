@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    environment:
+      CLUSTER_STRATEGY: gossip
+    networks: [cluster]
+
+networks:
+  cluster:
+    driver: bridge

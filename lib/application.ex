@@ -17,35 +17,27 @@ defmodule IascHordeExample.Application do
       Notificador.Notificador,
       IASC.Monitor,
 
-      # https://hexdocs.pm/horde/Horde.UniformQuorumDistribution.html
       {IASC.HordeSupervisor,
         [strategy: :one_for_one,
-        distribution_strategy: Horde.UniformQuorumDistribution,
+        distribution_strategy: Horde.UniformDistribution,
         process_redistribution: :active
       ]
         },
 
-      IASC.NodeObserver.Supervisor, # node supervisor. Not from Horde
+      IASC.NodeObserver.Supervisor,
       {Cluster.Supervisor, [topologies(), [name: IASC.ClusterSupervisor]]},
     ]
 
-    # See https://hexdocs.pm/elixir/Supervisor.html for other strategies and supported options
+
     opts = [strategy: :one_for_one, name: IascHordeExample.Supervisor]
     Supervisor.start_link(children, opts)
   end
 
-  # Descubrimiento de nodos sin hostnames fijos: para escalar alcanza con levantar otro
-  # nodo con la misma cookie. CLUSTER_STRATEGY elige la estrategia:
-  #
-  # - "gossip": cada nodo anuncia su nombre por UDP multicast (233.252.1.32:45892) y se
-  #   conecta a los que escucha. Es la que sirve entre máquinas/contenedores. Si hay varias
-  #   interfaces de red se puede fijar una con GOSSIP_MULTICAST_IF=<ip>.
-  # - "local": se conecta a todos los nodos registrados en el epmd de esta máquina.
-  #
-  # En Windows Erlang ignora `reuseaddr` en UDP, así que solo un nodo por máquina puede
-  # escuchar el puerto de gossip (el segundo falla con :eaddrinuse). Por eso ahí el
-  # default es "local"; en Linux/macOS/Docker es "gossip".
   defp topologies do
+    if Node.alive?(), do: estrategia(), else: []
+  end
+
+  defp estrategia do
     default = if match?({:win32, _}, :os.type()), do: "local", else: "gossip"
 
     case System.get_env("CLUSTER_STRATEGY", default) do

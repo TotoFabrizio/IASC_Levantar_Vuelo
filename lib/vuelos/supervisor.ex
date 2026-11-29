@@ -1,11 +1,6 @@
 defmodule Vuelos.VueloDynamicSupervisor do
   alias Vuelos.{Vuelo, VueloStore}
 
-  @doc """
-  El id lo genera el sistema y se devuelve como {:ok, id, pid}.
-  Datos obligatorios: aircraft_type, origin, destination, departure_at,
-  offer_expires_at y seats (%{ventana: n, pasillo: n, entre_asientos: n}).
-  """
   def create_vuelo(datos) when is_map(datos) do
     id = Vuelo.new_id()
 

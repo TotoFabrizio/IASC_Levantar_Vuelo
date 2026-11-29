@@ -1,6 +1,8 @@
 defmodule Vuelos.VueloTest do
   use ExUnit.Case
 
+  import ExUnit.CaptureLog
+
   alias Vuelos.{Vuelo, VueloDynamicSupervisor}
 
   defp crear_vuelo(seats) do
@@ -16,6 +18,68 @@ defmodule Vuelos.VueloTest do
 
     on_exit(fn -> VueloDynamicSupervisor.delete_vuelo(id) end)
     id
+  end
+
+  defp datos_vuelo do
+    %{
+      aircraft_type: "Boeing 737",
+      origin: "EZE",
+      destination: "MAD",
+      departure_at: DateTime.add(DateTime.utc_now(), 30, :day),
+      offer_expires_at: DateTime.add(DateTime.utc_now(), 7, :day),
+      seats: %{ventana: 1, pasillo: 1, entre_asientos: 1}
+    }
+  end
+
+  describe "publicar un vuelo" do
+    # "La información que la aerolínea debe proporcionar al sistema es: tipo de avión,
+    # cantidad de asientos por tipo, fecha y horario del vuelo, lugar de origen, lugar de
+    # destino, tiempo de oferta."
+    test "la aerolínea tiene que dar todos los datos del vuelo" do
+      for campo <- [:aircraft_type, :seats, :departure_at, :origin, :destination, :offer_expires_at] do
+        datos = Map.delete(datos_vuelo(), campo)
+
+        assert {:error, {:missing_keys, [^campo]}} = VueloDynamicSupervisor.create_vuelo(datos),
+               "se publicó un vuelo sin #{campo}"
+      end
+    end
+
+    test "un vuelo con todos los datos se publica con lo que informó la aerolínea" do
+      datos = datos_vuelo()
+      {:ok, id, _pid} = VueloDynamicSupervisor.create_vuelo(datos)
+      on_exit(fn -> VueloDynamicSupervisor.delete_vuelo(id) end)
+
+      assert %{
+               aircraft_type: "Boeing 737",
+               origin: "EZE",
+               destination: "MAD",
+               seats: %{ventana: 1, pasillo: 1, entre_asientos: 1},
+               estado: :abierto
+             } = Vuelo.get(id)
+    end
+
+    # "Cantidad de asientos por tipo (ventana, pasillo y/o entre asientos)": no hace falta
+    # que el avión tenga los tres tipos.
+    test "se puede publicar con solo algunos tipos de asiento" do
+      datos = %{datos_vuelo() | seats: %{ventana: 2, pasillo: 1}}
+      {:ok, id, _pid} = VueloDynamicSupervisor.create_vuelo(datos)
+      on_exit(fn -> VueloDynamicSupervisor.delete_vuelo(id) end)
+
+      assert Vuelo.get(id).seats == %{ventana: 2, pasillo: 1, entre_asientos: 0}
+
+      # Al no haber asientos entre medio, pedirlos se rechaza y se puede volver a elegir
+      {:ok, r} = Vuelo.reservar(id, "P")
+      assert {:error, {:not_enough_seats, _}} = Vuelo.elegir_asientos(id, r, %{entre_asientos: 1})
+      assert {:ok, _} = Vuelo.elegir_asientos(id, r, %{ventana: 1})
+    end
+
+    test "rechaza tipos de asiento desconocidos o cantidades inválidas" do
+      for seats <- [%{}, %{primera: 3}, %{ventana: -1}, %{ventana: "2"}] do
+        assert {:error, {:invalid_seats, _}} =
+                 VueloDynamicSupervisor.create_vuelo(%{datos_vuelo() | seats: seats}),
+               "aceptó seats: #{inspect(seats)}"
+      end
+    end
   end
 
   test "reservar no descuenta asientos y permite sobrevender" do
@@ -48,8 +112,18 @@ defmodule Vuelos.VueloTest do
     assert disp == %{ventana: 0, pasillo: 1, entre_asientos: 0}
     assert {:ok, %{estado: :pendiente}} = Vuelo.get_reserva(id, a)
 
-    assert {:ok, %{estado: :confirmada, asientos: %{pasillo: 1}}} =
-             Vuelo.elegir_asientos(id, c, %{pasillo: 1})
+    log =
+      capture_log(fn ->
+        assert {:ok, %{estado: :confirmada, asientos: %{pasillo: 1}}} =
+                 Vuelo.elegir_asientos(id, c, %{pasillo: 1})
+      end)
+
+    # "Al usuario A se le notifica que ese vuelo ya quedó cerrado por lo cual se le cancela
+    # la reserva." Y "siempre que un vuelo es cerrado, se les notifica a todas las personas
+    # que reservaron el vuelo": también a B y C, que compraron.
+    assert log =~ ~r/VUELO CERRADO para A: vuelo #{id} .*cancelada/
+    assert log =~ ~r/VUELO CERRADO para B: vuelo #{id} .*confirmada/
+    assert log =~ ~r/VUELO CERRADO para C: vuelo #{id} .*confirmada/
 
     # Se vendió todo: el vuelo cierra y a A se le cancela la reserva
     vuelo = Vuelo.get(id)
@@ -71,7 +145,15 @@ defmodule Vuelos.VueloTest do
     # Simula que pasó el tiempo de oferta y dispara el timer
     pid = Vuelo.whereis(id)
     :sys.replace_state(pid, &%{&1 | offer_expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})
-    send(pid, :fin_oferta)
+
+    log =
+      capture_log(fn ->
+        send(pid, :fin_oferta)
+        Vuelo.get(id)
+      end)
+
+    assert log =~ ~r/VUELO CERRADO para A: vuelo #{id} .*cancelada/
+    assert log =~ ~r/VUELO CERRADO para B: vuelo #{id} .*confirmada/
 
     vuelo = Vuelo.get(id)
     assert vuelo.estado == :cerrado
