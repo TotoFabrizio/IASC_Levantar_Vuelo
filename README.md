@@ -2,15 +2,47 @@
 
 ## Arquitectura
 
-Se decidió utilizar el modelo de actores ya que, como los actores son procesos totalmente independientes unos de otros, no tenemos problemas de concurrencia en lo que sería la memoria compartida. Además, se eligió el modelo de actores ya que, como los actores atienden de a un mensaje por vez, resolvemos el problema de que dos personas compren asientos a la vez sin el uso de transacciones o locks.
+Elegimos el modelo de actores porque los actores son procesos totalmente independientes entre sí, que no comparten memoria, así que no tenemos los problemas de concurrencia propios de la memoria compartida.
 
-Se decidió darle prioridad a los aspectos de disponibilidad y tolerancia a la partición; esta última no entraba en la discusión por el hecho de tratarse de un dominio distribuido, pero elegimos disponibilidad sobre consistencia ya que consideramos que poder responder a las peticiones era más importante que evitar sobrevender vuelos o perder ciertos registros cuando se resolvieran los conflictos.
+Además, como cada actor atiende un mensaje por vez, resolvemos el problema de que dos personas compren el mismo asiento al mismo tiempo sin usar transacciones ni locks.
 
-Los datos son únicamente manipulados por los procesos a los que les pertenecen, es decir, el proceso que corresponde a un vuelo va a ser el único que va a poder modificar su estado. Luego, el estado es replicado de forma optimista al resto de los nodos; esto se realizó de esta manera con el objetivo de responderles a los usuarios de forma rápida, a costa de que el estado no sea consistente entre todos los nodos de forma inmediata.
+Priorizamos la disponibilidad y la tolerancia a la partición. La tolerancia a la partición no estaba en discusión, porque se trata de un dominio distribuido.
 
-Los conflictos que podrían llegar a presentarse cuando dos clusters se conectan entre sí se resuelven manteniendo aquel estado que fue actualizado más recientemente, utilizando fecha y hora como referencia. Si bien esto no es necesariamente lo más óptimo, teniendo en cuenta que los relojes pueden diferir debido a temas de sincronización o pueden dar saltos debido a las sincronizaciones por el protocolo NTP, consideramos que para este requerimiento era una solución sencilla de implementar y que resolvía el problema en este caso.
+Entre disponibilidad y consistencia elegimos disponibilidad: consideramos que poder responder a las peticiones es más importante que evitar sobrevender vuelos o perder ciertos registros cuando se resuelven los conflictos.
 
-Ante la caída de un nodo, Horde la detecta y reinicia los procesos en otros nodos. Cuando estos procesos son iniciados, recuperan su estado desde los agents. Cuando se recupera un nodo, el mismo se conectará al cluster, los procesos que le pertenecían se iniciarán en él y les pedirá a los nodos del cluster que le pasen sus estados con el objetivo de armar el propio. Para ello existen procesos sincronizadores que se ocupan de que, cada vez que un nodo se conecta, se comuniquen su estado entre ellos y se resuelvan los conflictos, si es que existieran.
+Los datos solo los modifica el proceso al que pertenecen: el proceso de un vuelo es el único que puede cambiar su estado.
+
+Después, ese estado se replica de forma optimista al resto de los nodos. Lo hicimos así para responderles rápido a los usuarios, a costa de que el estado no sea consistente entre todos los nodos de forma inmediata.
+
+El estado está replicado en todos los nodos, lo que hace que el sistema sea resiliente a las caídas. A su vez, esto trae problemas de consistencia, ya que las réplicas podrían no llegar a todos los nodos en el mismo momento.
+
+Para replicar elegimos un broadcast *best-effort*: no garantiza que el mensaje les llegue a todos los nodos, pero agiliza la comunicación. Si un mensaje se pierde en un nodo, el próximo mensaje sobre el mismo proceso le lleva todos los cambios, porque cada réplica envía el estado completo. Lo decidimos así porque, como dijimos antes, en este sistema consideramos más importante la disponibilidad que la consistencia.
+
+Los conflictos que pueden aparecer cuando dos clusters se vuelven a conectar se resuelven conservando el estado que se actualizó más recientemente, usando la fecha y hora como referencia.
+
+No es necesariamente la solución óptima: los relojes de los nodos pueden diferir por problemas de sincronización, o dar saltos al sincronizarse por NTP. Aun así, consideramos que para este requerimiento era una solución sencilla de implementar y que resolvía el problema.
+
+Ante la caída de un nodo, Horde la detecta y reinicia sus procesos en otros nodos. Al iniciarse, estos procesos recuperan su estado desde los stores (`Agent`). Lo verificamos en `test/distribuido_test.exs`, que levanta dos nodos reales, mata de golpe el nodo donde vive un vuelo y comprueba que el otro nodo lo restaura sin perder reservas.
+
+Cuando un nodo se recupera, se conecta al cluster, Horde le traslada los procesos que le corresponden según la distribución y el nodo les pide a los demás sus estados para armar el propio. De eso se ocupan los procesos sincronizadores (`Sync`): cada vez que un nodo se conecta, intercambian su estado y resuelven los conflictos, si los hubiera.
+
+Para distribuir los procesos con Horde elegimos `Horde.UniformDistribution`, que reparte los procesos de forma uniforme entre los nodos disponibles.
+
+La preferimos por sobre `Horde.UniformQuorumDistribution` porque, con quórum, si en un cluster de dos nodos se cae uno, el que queda no tiene mayoría y no puede operar. Nuevamente, esta decisión concuerda con priorizar la disponibilidad por sobre la consistencia. `test/distribuido_test.exs` usa justamente un cluster de dos nodos.
+
+## Modelo
+
+Para modelar el dominio representamos el vuelo como la entidad central, que guarda toda su información: el avión, los asientos, la fecha de salida, la fecha de fin de la oferta, su estado y el motivo de cierre, entre otros datos.
+
+Como piden los requerimientos, reservar un vuelo no descuenta asientos: los asientos se descuentan cuando se eligen. Al elegirlos puede pasar que no haya suficientes; ese error no bloquea la reserva y permite volver a intentar la elección.
+
+Los vuelos se cierran por dos motivos: porque terminó la oferta o porque se vendieron todos los asientos. En los dos casos les notificamos a todos los usuarios que reservaron que el vuelo se cerró: a los que eligieron asientos, que su compra sigue confirmada, y a los que no, que su reserva fue cancelada.
+
+Si a un usuario no le importa qué asientos le tocan, igual tiene que elegir los tipos de asiento.
+
+Las alertas guardan toda la información necesaria para avisarle al usuario que hay disponible un vuelo que coincide con su búsqueda. La coincidencia se verifica en dos momentos: cuando se crea la alerta, para ver si ya existe un vuelo que coincida, y cuando se crea un vuelo, para ver si coincide con alguna de las alertas existentes.
+
+Estos comportamientos están cubiertos en `test/vuelo_test.exs` (incluido el escenario A/B/C del enunciado) y en `test/alerta_test.exs`.
 
 ## Árbol de supervisión
 
@@ -35,13 +67,38 @@ Ante la caída de un nodo, Horde la detecta y reinicia los procesos en otros nod
 
 ## Componentes
 
-El sistema cuenta con 7 componentes con los cuales podremos interactuar. Ellos son: `Vuelo`, `VueloStore`, `VueloDynamicSupervisor`, `Alerta`, `AlertaStore`, `AlertaDynamicSupervisor` y `Monitor`.
+El usuario interactúa con 7 componentes: `Vuelo`, `VueloStore`, `VueloDynamicSupervisor`, `Alerta`, `AlertaStore`, `AlertaDynamicSupervisor` y `Monitor`.
 
 `VueloDynamicSupervisor` y `AlertaDynamicSupervisor` no son supervisores propiamente dichos, ya que la supervisión la hace el supervisor de Horde: son módulos que se usan para crear o eliminar los procesos que les corresponden. Los stores se utilizan principalmente para consultar los vuelos y alertas existentes. `Monitor` se utiliza para consultar el estado de un nodo o de todo el cluster. `Vuelo` se utiliza para el resto de las interacciones con un vuelo, como reservarlo y elegir asientos, y `Alerta` para consultar una alerta.
 
-También contamos con otros componentes que no serán utilizados por los usuarios, como los procesos de sincronización.
+También hay otros componentes que los usuarios no utilizan directamente, como los procesos de sincronización.
 
-La comunicación se realiza completamente a través del intercambio de mensajes propios de OTP, utilizando `:erpc.multicast` o `:erpc.multicall` para realizar el broadcast al resto de los nodos. En esta etapa del proyecto el broadcast es *best-effort* (sin reintentos ni confirmación de entrega), ya que suponemos que no tendremos problemas de red y que todos los mensajes van a llegar. Si aun así se perdiera un mensaje de réplica mientras los nodos siguen conectados, la diferencia se corrige recién con la próxima modificación de ese vuelo o alerta (que replica el estado completo) o cuando el nodo se reconecte, ya que los procesos sincronizadores solo actúan cuando un nodo se conecta al cluster.
+Toda la comunicación se hace con el intercambio de mensajes propio de OTP, y usamos `:erpc.multicast` o `:erpc.multicall` para hacer el broadcast al resto de los nodos. En esta etapa del proyecto el broadcast es *best-effort* (sin reintentos ni confirmación de entrega), ya que suponemos que no tendremos problemas de red y que todos los mensajes van a llegar.
+
+Si aun así se perdiera un mensaje de réplica mientras los nodos siguen conectados, la diferencia se corrige recién con la próxima modificación de ese vuelo o alerta (que replica el estado completo) o cuando el nodo se reconecte, ya que los procesos sincronizadores solo actúan cuando un nodo se conecta al cluster.
+
+```mermaid
+flowchart LR
+  C[Cliente] -->|create_vuelo / create_alerta| DS[DynamicSupervisors]
+  DS -->|start_child| HS[HordeSupervisor]
+  HS -->|inicia y reinicia| V[Vuelo / Alerta]
+  C -->|GenServer.call vía HordeRegistry| V
+  C -->|consultas| ST[Stores locales]
+  V -->|put| ST
+  V -->|":erpc.multicast"| SR[Stores de otros nodos]
+  V -->|vuelo_nuevo / vuelo_cerrado| N[Notificador]
+  N -->|by_vuelo / by_alerta| ST
+  V -->|evento| M[Monitor]
+  SY[Sync] -->|":erpc.call export"| SR
+  NO[NodeObserver] -->|set_members| HS
+  LC[libcluster] -->|conecta nodos| NO
+```
+
+## Monitoreo
+
+El sistema cuenta con un monitoreo sencillo que registra métricas de los eventos que elegimos: reservas, compras, rechazos, consultas y alertas creadas. El monitor guarda estas métricas y las informa cuando se las consulta, tanto las de un nodo (`IASC.Monitor.stats/0`) como las de todo el cluster (`IASC.Monitor.stats_cluster/0`).
+
+El intervalo de medición y el umbral a partir del cual consideramos que hay un pico de demanda se configuran en el propio monitor. Si un nodo llega a un pico, emite un warning, pero no escala de forma automática: el escalado es manual, con los comandos de la sección siguiente.
 
 ## Cómo iniciar la app con Docker
 
@@ -90,10 +147,10 @@ Para inspeccionar el cluster, `observer_node.sh` levanta un nodo oculto sin la a
 
 Vuelos.Vuelo.get(id)
 
-#reservar (sin asiento; se puede sobrevender)
+# Reservar (sin asiento; se puede sobrevender)
 {:ok, reserva_id} = Vuelos.Vuelo.reservar(id, "Pedro")
 
-#elegir asientos -> confirma la compra (o error para volver a elegir)
+# Elegir asientos -> confirma la compra (o error para volver a elegir)
 Vuelos.Vuelo.elegir_asientos(id, reserva_id, %{ventana: 2, pasillo: 1})
 
 Vuelos.Vuelo.get_reserva(id, reserva_id)
