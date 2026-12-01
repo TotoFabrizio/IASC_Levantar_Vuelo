@@ -122,11 +122,10 @@ defmodule Alertas.Alerta do
 
 
   # Si Horde detecta el mismo nombre registrado en dos nodos (al reconectarse tras una
-  # partición), le avisa a uno con {:shutdown, :name_conflict}. Como usamos trap_exit,
+  # partición), le avisa al perdedor con {:name_conflict, ...}. Como usamos trap_exit,
   # llega como mensaje: terminamos con razón :shutdown para que `transient` no lo reinicie.
   @impl true
-  def handle_info({:EXIT, _from, reason}, state)
-      when reason in [:name_conflict, {:shutdown, :name_conflict}] do
+  def handle_info({:EXIT, _from, {:name_conflict, _clave, _registry, _ganador}}, state) do
     Logger.warning("Conflicto de nombre, termina el proceso duplicado: #{inspect(state.id)}")
     {:stop, {:shutdown, :name_conflict}, state}
   end

@@ -3,8 +3,7 @@ defmodule IASC.NodeObserver do
   require Logger
 
   alias IASC.HordeSupervisor
-
-  @registries [IASC.HordeRegistry]
+  alias IASC.HordeRegistry
 
   def start_link(_) do
     GenServer.start_link(__MODULE__, %{})
@@ -34,9 +33,8 @@ defmodule IASC.NodeObserver do
   def handle_info(_msg, state), do: {:noreply, state}
 
   defp update_all_members do
-    for name <- @registries ++ [HordeSupervisor] do
-      set_members(name)
-    end
+    set_members(HordeSupervisor)
+    set_members(HordeRegistry)
   end
 
   defp set_members(name) do

@@ -251,8 +251,7 @@ defmodule Vuelos.Vuelo do
 
 
   @impl true
-  def handle_info({:EXIT, _from, reason}, state)
-      when reason in [:name_conflict, {:shutdown, :name_conflict}] do
+  def handle_info({:EXIT, _from, {:name_conflict, _clave, _registry, _ganador}}, state) do
     Logger.warning("Conflicto de nombre, termina el proceso duplicado: #{inspect(state.id)}")
     {:stop, {:shutdown, :name_conflict}, state}
   end

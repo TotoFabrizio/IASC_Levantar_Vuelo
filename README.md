@@ -18,7 +18,7 @@ El estado está replicado en todos los nodos, lo que hace que el sistema sea res
 
 Para replicar elegimos un broadcast *best-effort*: no garantiza que el mensaje les llegue a todos los nodos, pero agiliza la comunicación. Si un mensaje se pierde en un nodo, el próximo mensaje sobre el mismo proceso le lleva todos los cambios, porque cada réplica envía el estado completo. Lo decidimos así porque, como dijimos antes, en este sistema consideramos más importante la disponibilidad que la consistencia.
 
-Los conflictos que pueden aparecer cuando dos clusters se vuelven a conectar se resuelven conservando el estado que se actualizó más recientemente, usando la fecha y hora como referencia.
+Los conflictos que pueden aparecer cuando dos clusters se vuelven a conectar se resuelven conservando el estado que se actualizó más recientemente, usando la fecha y hora como referencia y, en el caso de que se presentara un empate, se desempata por el nodo.
 
 No es necesariamente la solución óptima: los relojes de los nodos pueden diferir por problemas de sincronización, o dar saltos al sincronizarse por NTP. Aun así, consideramos que para este requerimiento era una solución sencilla de implementar y que resolvía el problema.
 
@@ -73,7 +73,7 @@ El usuario interactúa con 7 componentes: `Vuelo`, `VueloStore`, `VueloDynamicSu
 
 También hay otros componentes que los usuarios no utilizan directamente, como los procesos de sincronización.
 
-Toda la comunicación se hace con el intercambio de mensajes propio de OTP, y usamos `:erpc.multicast` o `:erpc.multicall` para hacer el broadcast al resto de los nodos. En esta etapa del proyecto el broadcast es *best-effort* (sin reintentos ni confirmación de entrega), ya que suponemos que no tendremos problemas de red y que todos los mensajes van a llegar.
+Toda la comunicación se hace con el intercambio de mensajes propio de OTP, y usamos `:erpc.multicast` o `:erpc.multicall` para hacer el broadcast al resto de los nodos. En esta etapa del proyecto el broadcast es *best-effort* (sin reintentos ni confirmación de entrega), ya que, aunque existan problemas de red, como ante cada broadcast enviamos todo el estado del proceso, eventualmente se llegará a un estado consistente.
 
 Si aun así se perdiera un mensaje de réplica mientras los nodos siguen conectados, la diferencia se corrige recién con la próxima modificación de ese vuelo o alerta (que replica el estado completo) o cuando el nodo se reconecte, ya que los procesos sincronizadores solo actúan cuando un nodo se conecta al cluster.
 
@@ -98,7 +98,29 @@ flowchart LR
 
 El sistema cuenta con un monitoreo sencillo que registra métricas de los eventos que elegimos: reservas, compras, rechazos, consultas y alertas creadas. El monitor guarda estas métricas y las informa cuando se las consulta, tanto las de un nodo (`IASC.Monitor.stats/0`) como las de todo el cluster (`IASC.Monitor.stats_cluster/0`).
 
-El intervalo de medición y el umbral a partir del cual consideramos que hay un pico de demanda se configuran en el propio monitor. Si un nodo llega a un pico, emite un warning, pero no escala de forma automática: el escalado es manual, con los comandos de la sección siguiente.
+El intervalo de medición y el umbral a partir del cual consideramos que hay un pico de demanda se configuran en el propio monitor. Si un nodo llega a un pico, emite un warning, pero no escala de forma automática: el escalado es manual, con los comandos de la sección "Escalar manualmente".
+
+## Escenarios de falla
+
+| Escenario | Qué pasa | ¿Se pierde algo? |
+|---|---|---|
+| Se cae el proceso de un vuelo o alerta | El supervisor lo reinicia en el mismo nodo y recupera su estado del store | No |
+| Se cae un nodo | Horde reinicia sus procesos en los nodos que quedan, que leen el estado de sus stores | Solo los cambios cuya réplica no llegó antes de la caída |
+| Se cae un nodo menos de 300 ms después de crear un vuelo | Los demás nodos todavía no saben que el proceso existía y no lo reinician | El proceso; los datos quedan en los stores si llegó la réplica |
+| Se pierde un mensaje de réplica con los nodos conectados | Ese nodo queda desactualizado | No, si después hay otra modificación o una reconexión; sí, si el nodo dueño se cae antes |
+| Partición de red | Cada parte sigue operando con su propia copia del vuelo; se puede vender el mismo asiento en las dos | Al reconectarse se conserva la versión más reciente del vuelo completo: se pierden las reservas y compras hechas del otro lado |
+
+## Decisiones del equipo
+
+El enunciado pide que las alertas se comparen por fecha y/o mes. Nosotros consideramos que era más lógico que coincidieran por fecha o por mes, ya que no tenía sentido pedir que coincidieran por fecha y por mes simultáneamente, porque uno es más restrictivo que el otro.
+
+En cuanto a las fechas de las alertas, se comparan con las de los vuelos únicamente por la fecha en sí e ignoran por completo el horario.
+
+Decidimos hacer las notificaciones a través del `Logger`. Entendemos que es bastante restrictivo, pero consideramos que para esta primera aproximación loggear las notificaciones por las alertas es suficiente.
+
+Al publicar un vuelo, los tipos de asiento que la aerolínea no informa quedan con 0 asientos disponibles. Al elegir asientos, en cambio, el pedido incluye solo los tipos que la persona quiere, con cantidades mayores a 0, por lo que siempre hay que elegir explícitamente los tipos y las cantidades de asientos. En el caso de que al usuario no le interesen los asientos, tendrá que seleccionarlos de forma manual.
+
+En cuanto a las alertas, decidimos agregar una instancia extra de comparación contra los vuelos: cuando se crea la alerta, se verifica si coincide con un vuelo activo ya existente.
 
 ## Cómo iniciar la app con Docker
 

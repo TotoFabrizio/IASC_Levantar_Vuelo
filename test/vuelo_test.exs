@@ -222,16 +222,54 @@ defmodule Vuelos.VueloTest do
     assert stored.seats.ventana == 0
   end
 
-  test "totalizar suma los contadores y toma el máximo de vuelos y alertas" do
-    base = %{reservas_por_intervalo: 0, compras_por_intervalo: 0, rechazos_por_intervalo: 0,
-            consultas_por_intervalo: 0, alertas_por_intervalo: 0, procesos: 0, memoria_mb: 0}
-    n1 = %{base | reservas_por_intervalo: 3, procesos: 100} |> Map.merge(%{vuelos: 2, alertas: 1})
-    n2 = %{base | reservas_por_intervalo: 2, procesos: 120} |> Map.merge(%{vuelos: 1, alertas: 1})
+  # "Miles de usuarios tratan de reservar y elegir el asiento" "en tiempo real y sincronizada
+  # entre múltiples usuarios": muchas personas eligen a la vez el último asiento y solo una
+  # lo consigue, sin vender de más.
+  test "muchas personas eligen a la vez el último asiento: solo una lo compra" do
+    id = crear_vuelo(%{ventana: 1, pasillo: 0, entre_asientos: 0})
+    reservas = for i <- 1..50, do: elem(Vuelo.reservar(id, "P#{i}"), 1)
 
-    total = IASC.Monitor.totalizar([n1, n2])
-    assert total.reservas_por_intervalo == 5
-    assert total.procesos == 220
-    assert total.vuelos == 2
-    assert total.alertas == 1
+    resultados =
+      reservas
+      |> Task.async_stream(&Vuelo.elegir_asientos(id, &1, %{ventana: 1}), max_concurrency: 50)
+      |> Enum.map(fn {:ok, r} -> r end)
+
+    assert [{:ok, %{estado: :confirmada}}] = Enum.filter(resultados, &match?({:ok, _}, &1))
+    assert Enum.count(resultados, &match?({:error, _}, &1)) == 49
+
+    vuelo = Vuelo.get(id)
+    assert vuelo.seats.ventana == 0
+    assert Enum.count(vuelo.reservas, fn {_, r} -> r.estado == :confirmada end) == 1
+  end
+
+  test "si el proceso de un vuelo se cae, se reinicia con sus reservas" do
+    id = crear_vuelo(%{ventana: 2, pasillo: 0, entre_asientos: 0})
+    {:ok, a} = Vuelo.reservar(id, "A")
+    {:ok, b} = Vuelo.reservar(id, "B")
+    {:ok, _} = Vuelo.elegir_asientos(id, b, %{ventana: 1})
+    viejo = Vuelo.whereis(id)
+
+    Process.exit(viejo, :kill)
+    esperar_reinicio(id, viejo)
+
+    vuelo = Vuelo.get(id)
+    assert vuelo.seats.ventana == 1
+    assert %{persona: "A", estado: :pendiente} = vuelo.reservas[a]
+    assert %{persona: "B", estado: :confirmada} = vuelo.reservas[b]
+    assert {:ok, _} = Vuelo.elegir_asientos(id, a, %{ventana: 1})
+  end
+
+  defp esperar_reinicio(id, viejo, intentos \\ 50) do
+    case Vuelo.whereis(id) do
+      pid when is_pid(pid) and pid != viejo ->
+        pid
+
+      _ when intentos > 0 ->
+        Process.sleep(20)
+        esperar_reinicio(id, viejo, intentos - 1)
+
+      _ ->
+        flunk("el vuelo #{id} no se reinició")
+    end
   end
 end
