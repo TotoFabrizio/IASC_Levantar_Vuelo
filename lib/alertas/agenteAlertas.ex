@@ -11,12 +11,14 @@ defmodule Alertas.AlertaStore do
   # --- Escritura local ---
 
   # No pisa una versión más nueva
-  def put(%Alerta{} = alerta),
-    do:
-      Agent.update(
-        __MODULE__,
-        &Map.update(&1, alerta.id, alerta, fn actual -> IASC.Version.newest(actual, alerta) end)
-      )
+  def put(%Alerta{} = alerta) do
+    Agent.get_and_update(__MODULE__, fn alertas ->
+      actual = Map.get(alertas, alerta.id)
+      nuevo = if actual, do: IASC.Version.newest(actual, alerta), else: alerta
+      {nuevo != actual, Map.put(alertas, alerta.id, nuevo)}
+    end)
+  end
+
   def delete(id), do: Agent.update(__MODULE__, &Map.delete(&1, id))
 
   # --- Lectura local ---
@@ -41,8 +43,12 @@ defmodule Alertas.AlertaStore do
 
   # --- Replicación ---
 
-  def replicate(%Alerta{} = alerta),
-    do: :erpc.multicast(NodeObserver.app_nodes(), __MODULE__, :put, [alerta])
+  def replicate(%Alerta{} = alerta), do: IASC.Gossip.difundir(__MODULE__, alerta)
+
+  def recibir(%Alerta{} = alerta) do
+    if put(alerta), do: IASC.Gossip.difundir(__MODULE__, alerta)
+    :ok
+  end
 
   def delete_everywhere(id) do
     delete(id)

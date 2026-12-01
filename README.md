@@ -16,7 +16,7 @@ Después, ese estado se replica de forma optimista al resto de los nodos. Lo hic
 
 El estado está replicado en todos los nodos, lo que hace que el sistema sea resiliente a las caídas. A su vez, esto trae problemas de consistencia, ya que las réplicas podrían no llegar a todos los nodos en el mismo momento.
 
-Para replicar elegimos un broadcast *best-effort*: no garantiza que el mensaje les llegue a todos los nodos, pero agiliza la comunicación. Si un mensaje se pierde en un nodo, el próximo mensaje sobre el mismo proceso le lleva todos los cambios, porque cada réplica envía el estado completo. Lo decidimos así porque, como dijimos antes, en este sistema consideramos más importante la disponibilidad que la consistencia.
+Para replicar elegimos un broadcast de tipo *gossip*: el nodo dueño del proceso le envía el estado a algunos nodos elegidos al azar (dos, por defecto) y cada nodo que recibe una versión nueva se la reenvía a otros nodos al azar. Si la versión ya la tenía, no la reenvía, así que la difusión se corta sola. No garantiza que el mensaje les llegue a todos los nodos, pero reparte el trabajo de replicar entre los nodos en vez de cargárselo todo al dueño. Si un nodo se queda sin un mensaje, el próximo mensaje sobre el mismo proceso le lleva todos los cambios, porque cada réplica envía el estado completo. Lo decidimos así porque, como dijimos antes, en este sistema consideramos más importante la disponibilidad que la consistencia.
 
 Los conflictos que pueden aparecer cuando dos clusters se vuelven a conectar se resuelven conservando el estado que se actualizó más recientemente, usando la fecha y hora como referencia y, en el caso de que se presentara un empate, se desempata por el nodo.
 
@@ -73,9 +73,9 @@ El usuario interactúa con 7 componentes: `Vuelo`, `VueloStore`, `VueloDynamicSu
 
 También hay otros componentes que los usuarios no utilizan directamente, como los procesos de sincronización.
 
-Toda la comunicación se hace con el intercambio de mensajes propio de OTP, y usamos `:erpc.multicast` o `:erpc.multicall` para hacer el broadcast al resto de los nodos. En esta etapa del proyecto el broadcast es *best-effort* (sin reintentos ni confirmación de entrega), ya que, aunque existan problemas de red, como ante cada broadcast enviamos todo el estado del proceso, eventualmente se llegará a un estado consistente.
+Toda la comunicación se hace con el intercambio de mensajes propio de OTP. Las réplicas se difunden por gossip (`IASC.Gossip`), con `:erpc.multicast` hacia unos pocos nodos elegidos al azar, mientras que los borrados de vuelos y alertas (`:erpc.multicast`) y las consultas del monitor (`:erpc.multicall`) van a todos los nodos. No hay reintentos ni confirmación de entrega, ya que, aunque existan problemas de red, como cada mensaje lleva todo el estado del proceso, eventualmente se llegará a un estado consistente.
 
-Si aun así se perdiera un mensaje de réplica mientras los nodos siguen conectados, la diferencia se corrige recién con la próxima modificación de ese vuelo o alerta (que replica el estado completo) o cuando el nodo se reconecte, ya que los procesos sincronizadores solo actúan cuando un nodo se conecta al cluster.
+Si aun así un nodo no recibiera una réplica mientras los nodos siguen conectados (porque se perdió el mensaje o porque el gossip no llegó a elegirlo), la diferencia se corrige recién con la próxima modificación de ese vuelo o alerta (que replica el estado completo) o cuando el nodo se reconecte, ya que los procesos sincronizadores solo actúan cuando un nodo se conecta al cluster.
 
 ```mermaid
 flowchart LR
@@ -85,7 +85,7 @@ flowchart LR
   C -->|GenServer.call vía HordeRegistry| V
   C -->|consultas| ST[Stores locales]
   V -->|put| ST
-  V -->|":erpc.multicast"| SR[Stores de otros nodos]
+  V -->|"gossip (:erpc.multicast)"| SR[Stores de otros nodos]
   V -->|vuelo_nuevo / vuelo_cerrado| N[Notificador]
   N -->|by_vuelo / by_alerta| ST
   V -->|evento| M[Monitor]
@@ -107,7 +107,7 @@ El intervalo de medición y el umbral a partir del cual consideramos que hay un 
 | Se cae el proceso de un vuelo o alerta | El supervisor lo reinicia en el mismo nodo y recupera su estado del store | No |
 | Se cae un nodo | Horde reinicia sus procesos en los nodos que quedan, que leen el estado de sus stores | Solo los cambios cuya réplica no llegó antes de la caída |
 | Se cae un nodo menos de 300 ms después de crear un vuelo | Los demás nodos todavía no saben que el proceso existía y no lo reinician | El proceso; los datos quedan en los stores si llegó la réplica |
-| Se pierde un mensaje de réplica con los nodos conectados | Ese nodo queda desactualizado | No, si después hay otra modificación o una reconexión; sí, si el nodo dueño se cae antes |
+| Un nodo no recibe una réplica con los nodos conectados (se perdió el mensaje o el gossip no lo eligió) | Ese nodo queda desactualizado | No, si después hay otra modificación o una reconexión; sí, si antes se cae el nodo dueño y Horde reinicia el proceso en ese nodo |
 | Partición de red | Cada parte sigue operando con su propia copia del vuelo; se puede vender el mismo asiento en las dos | Al reconectarse se conserva la versión más reciente del vuelo completo: se pierden las reservas y compras hechas del otro lado |
 
 ## Decisiones del equipo

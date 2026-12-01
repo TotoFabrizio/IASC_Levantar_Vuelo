@@ -13,8 +13,11 @@ defmodule Vuelos.VueloStore do
   # --- Escritura ---
 
   def put(%Vuelo{} = vuelo) do
-    # No pisa una versión más nueva
-    Agent.update(__MODULE__, &Map.update(&1, vuelo.id, vuelo, fn actual -> IASC.Version.newest(actual, vuelo) end))
+    Agent.get_and_update(__MODULE__, fn vuelos ->
+      actual = Map.get(vuelos, vuelo.id)
+      nuevo = if actual, do: IASC.Version.newest(actual, vuelo), else: vuelo
+      {nuevo != actual, Map.put(vuelos, vuelo.id, nuevo)}
+    end)
   end
 
   def delete(id) do
@@ -57,8 +60,12 @@ defmodule Vuelos.VueloStore do
   end
   # --- Replicación ---
 
-  def replicate(%Vuelo{} = vuelo),
-    do: :erpc.multicast(NodeObserver.app_nodes(), __MODULE__, :put, [vuelo])
+  def replicate(%Vuelo{} = vuelo), do: IASC.Gossip.difundir(__MODULE__, vuelo)
+
+  def recibir(%Vuelo{} = vuelo) do
+    if put(vuelo), do: IASC.Gossip.difundir(__MODULE__, vuelo)
+    :ok
+  end
 
   def delete_everywhere(id) do
     delete(id)
